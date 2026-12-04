@@ -1523,7 +1523,7 @@ impl Session {
         self.highlight_words_lower = self
             .highlight_words
             .split(',')
-            .map(|s| self.network_support.canonicalize(s.trim()))
+            .map(|s| self.network_support.fold_text(s.trim()))
             .filter(|s| !s.is_empty())
             .collect();
         self.ignore_list_lower = self
@@ -9590,7 +9590,7 @@ impl Session {
         // generic "word" tokenizers split (`foo-bar`, `[alice]`, `node.js`,
         // ...). Search for each complete casemapped needle and validate
         // IRC-identifier boundaries instead of token equality.
-        let content_key = self.network_support.canonicalize(content);
+        let content_key = self.network_support.fold_text(content);
 
         if !self.my_nick_lower.is_empty() && ident_contains(&content_key, &self.my_nick_lower) {
             return true;
@@ -12597,6 +12597,34 @@ pub(crate) mod tests {
         };
         assert_eq!(support.canonicalize("#CAFÉ"), support.canonicalize("#café"));
         assert!(support.identifiers_equal("Élodie", "élodie"));
+    }
+
+    #[test]
+    fn utf8mapping_mentions_match_a_non_ascii_nick_inside_a_sentence() {
+        let support = NetworkSupport {
+            case_mapping: CaseMapping::Utf8Rfc8265,
+            ..NetworkSupport::default()
+        };
+        assert_eq!(support.fold_text("Élodie: hi  there"), "élodie: hi  there");
+        // A word the identifier profile rejects is still lowercased.
+        assert_eq!(support.fold_text("ÉLODIE👋"), "élodie👋");
+
+        let (mut app, _rx) = test_app_connected();
+        app.handle_numeric(
+            RPL_ISUPPORT,
+            &[
+                "Élodie".into(),
+                "UTF8MAPPING=rfc8265".into(),
+                "are supported".into(),
+            ],
+        );
+        app.set_session_nick("Élodie".into(), true);
+        app.highlight_words = "Café au lait".into();
+        app.update_cached_lowercase();
+        assert!(app.check_nick_mention("Élodie: hi"), "#412");
+        assert!(app.check_nick_mention("hey ÉLODIE, look"));
+        assert!(app.check_nick_mention("one CAFÉ AU LAIT please"));
+        assert!(!app.check_nick_mention("Élodies are nice"));
     }
 
     #[test]

@@ -146,14 +146,14 @@ impl Session {
             .rule(&key)
             .and_then(|rule| rule.highlight_terms.as_ref())
         {
-            let content = self.network_support.canonicalize(content);
+            let content = self.network_support.fold_text(content);
             return (!self.my_nick_lower.is_empty()
                 && super::ident_contains(&content, &self.my_nick_lower))
                 || terms.iter().any(|term| {
                     !term.trim().is_empty()
                         && super::ident_contains(
                             &content,
-                            &self.network_support.canonicalize(term.trim()),
+                            &self.network_support.fold_text(term.trim()),
                         )
                 });
         }

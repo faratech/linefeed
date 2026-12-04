@@ -675,6 +675,36 @@ impl CaseMapping {
         value.chars().map(|c| self.fold_char(c)).collect()
     }
 
+    /// Fold free text, such as a message, so that a casemapped nick or
+    /// highlight word can be found in it. The ASCII mappings fold per
+    /// character, exactly like `canonicalize`. The rfc8265 profile rejects
+    /// spaces, so a whole message would fall back to ASCII folding and never
+    /// match a nick like `Élodie`: it is folded word by word instead, and a
+    /// word the profile rejects is lowercased (#412).
+    pub fn fold_text(self, text: &str) -> String {
+        if self != CaseMapping::Utf8Rfc8265 {
+            return self.canonicalize(text);
+        }
+        let mut folded = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(word_len);
+            if !word.is_empty() {
+                match UsernameCaseMapped::new().enforce(word) {
+                    Ok(word) => folded.push_str(&word),
+                    Err(_) => folded.push_str(&word.to_lowercase()),
+                }
+            }
+            let space_len = tail
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(tail.len());
+            folded.push_str(&tail[..space_len]);
+            rest = &tail[space_len..];
+        }
+        folded
+    }
+
     /// Ordering equivalent to comparing the two `canonicalize` outputs,
     /// without allocating in the ASCII-based mappings: folding is per
     /// character and independent, so comparing folded character streams
@@ -817,6 +847,11 @@ impl NetworkSupport {
             return format!("{first}{}", self.case_mapping.canonicalize(rest));
         }
         self.case_mapping.canonicalize(value)
+    }
+
+    /// See `CaseMapping::fold_text`.
+    pub fn fold_text(&self, text: &str) -> String {
+        self.case_mapping.fold_text(text)
     }
 
     /// `canonicalize` ordering without the allocation, for sorting. The
