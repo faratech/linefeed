@@ -9,7 +9,7 @@ repository = "https://github.com/faratech/linefeed"
 
 [dependencies]
 # GUI (no default_fonts - we load custom fonts)
-egui = "0.37.0"
+egui = "0.38.0"
 
 # Async runtime (minimal features for lower memory)
 tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
@@ -27,7 +27,7 @@ dirs = "7.0.0"
 base64 = "0.23.1"  # For SASL authentication
 precis-profiles = "0.2.0" # IRCv3 UTF8MAPPING=rfc8265 identifier folding
 hmac = "0.13.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 pbkdf2 = "0.13.0"
 getrandom = "0.4.3"
 mimalloc = { version = "0.1.52", default-features = false }  # Lower memory allocator
@@ -43,7 +43,7 @@ url = "2.5.9"
 
 # Platform-specific: eframe with x11/wayland only on Linux
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "persistence", "x11", "wayland", "clipboard"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "persistence", "x11", "wayland", "clipboard"] }
 
 # Used by cfg(unix) code paths (local time conversion), so macOS needs it too
 [target.'cfg(unix)'.dependencies]
@@ -53,7 +53,7 @@ libc = "0.2"
 # glow cannot create a context on GPU-less Windows VMs, which only offer GDI's
 # OpenGL 1.1, so the app exited or crashed there before showing a window.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "persistence", "clipboard"] }
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "persistence", "clipboard"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

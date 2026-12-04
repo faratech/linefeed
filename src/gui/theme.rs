@@ -256,7 +256,7 @@ pub(crate) fn apply(ctx: &egui::Context, prefs: &DisplayPrefs) {
     visuals.window_fill = palette.panel;
     visuals.extreme_bg_color = palette.bg;
     visuals.faint_bg_color = palette.raise;
-    visuals.code_bg_color = palette.raise;
+    visuals.code.bg_color = palette.raise;
     visuals.hyperlink_color = palette.accent;
     // Hints and other weak text: egui's default is the text colour at half
     // strength, which does not read on the light theme.
