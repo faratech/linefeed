@@ -287,19 +287,24 @@ impl Session {
             }
 
             "TOPIC" => {
-                // current_channel is a nick in a query tab: TOPIC <nick> is
-                // a server error, so only a channel tab qualifies (#314).
-                if let Some(channel) = &self.current_target().map(str::to_string)
-                    && self.is_channel_name(channel)
-                {
-                    if args.is_empty() {
-                        self.send_command(IrcCommand::Topic(channel.clone(), None));
-                    } else {
-                        self.send_command(IrcCommand::Topic(
-                            channel.clone(),
-                            Some(args.to_string()),
-                        ));
-                    }
+                // `/topic #chan [text]` names its channel, as in mIRC (#411).
+                // Otherwise the current tab is the target, and only a channel
+                // tab qualifies: in a query tab current_channel is a nick, and
+                // TOPIC <nick> is a server error (#314).
+                let (first, rest) = split_word(args);
+                let (channel, text) = if self.is_channel_name(first) {
+                    (Some(first.to_string()), rest)
+                } else {
+                    (
+                        self.current_target()
+                            .filter(|target| self.is_channel_name(target))
+                            .map(str::to_string),
+                        args,
+                    )
+                };
+                if let Some(channel) = channel {
+                    let text = (!text.is_empty()).then(|| text.to_string());
+                    self.send_command(IrcCommand::Topic(channel, text));
                 } else {
                     self.add_message_to_current(ChatMessage::system(
                         "/topic works in a channel tab",
@@ -2578,7 +2583,7 @@ impl Session {
             (
                 "=== Channel Commands ===",
                 vec![
-                    "/topic [text]       - View or set topic",
+                    "/topic [#ch] [text] - View or set topic",
                     "/names [#channel]   - List users in channel",
                     "/list [pattern]     - List channels",
                     "/cycle              - Part and rejoin (alias: /hop, /rejoin)",
@@ -3382,6 +3387,37 @@ mod tests {
         assert_eq!(
             app.conversations["#Room"].key.as_deref(),
             Some("secret-key")
+        );
+    }
+
+    #[test]
+    fn topic_targets_a_named_channel_or_the_current_channel_tab() {
+        let (mut app, mut rx) = connected_command_app();
+        let mut channel = Channel::new();
+        channel.joined = true;
+        app.conversations.insert("#bar".into(), channel);
+        test_select_target(&mut app, "#bar");
+
+        app.process_command("/topic #other New topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#other".into(), Some("New topic".into())),
+            "the named channel is the target, not the current tab (#411)"
+        );
+        app.process_command("/topic #other");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#other".into(), None)
+        );
+        app.process_command("/topic New topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#bar".into(), Some("New topic".into()))
+        );
+        app.process_command("/topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#bar".into(), None)
         );
     }
 
