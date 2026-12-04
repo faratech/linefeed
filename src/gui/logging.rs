@@ -794,6 +794,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: Default::default(),
             row_height: Cell::default(),
         })
@@ -820,6 +821,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
                 is_highlight: false,
                 no_log: false,
                 pending_echo: false,
+                counts_unread: false,
                 render_cache: Default::default(),
                 row_height: Cell::default(),
             })
@@ -851,6 +853,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
                 is_highlight: false,
                 no_log: false,
                 pending_echo: false,
+                counts_unread: false,
                 render_cache: Default::default(),
                 row_height: Cell::default(),
             })
@@ -1012,6 +1015,7 @@ mod tests {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: Default::default(),
             row_height: Cell::default(),
         }

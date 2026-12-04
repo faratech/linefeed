@@ -374,6 +374,10 @@ pub struct ChatMessage {
     /// local log looks identical (no msgid, no server-time) and must never be
     /// stamped by a new message's echo.
     pub pending_echo: bool,
+    /// This row added one to its conversation's unread count. Rows that do
+    /// not count (joins, quits, nick, topic and mode changes) sit among the
+    /// unread ones, so they are skipped when locating them (#406).
+    pub counts_unread: bool,
     /// Parsed formatting + URL segments, computed lazily on first render.
     /// Content never changes after construction, so the cache never invalidates.
     pub render_cache: OnceCell<Vec<RenderSegment>>,
@@ -432,6 +436,7 @@ impl ChatMessage {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: OnceCell::new(),
             row_height: Cell::default(),
         }
@@ -461,6 +466,7 @@ impl ChatMessage {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: OnceCell::new(),
             row_height: Cell::default(),
         }
@@ -486,6 +492,7 @@ impl ChatMessage {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: OnceCell::new(),
             row_height: Cell::default(),
         }
@@ -511,6 +518,7 @@ impl ChatMessage {
             is_highlight: true,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: OnceCell::new(),
             row_height: Cell::default(),
         }
@@ -536,6 +544,7 @@ impl ChatMessage {
             is_highlight: true,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: OnceCell::new(),
             row_height: Cell::default(),
         }
@@ -1221,13 +1230,44 @@ impl Channel {
         self.people_index.take();
     }
 
+    /// Where the unread rows start: the oldest of the newest `unread` rows
+    /// that counted toward it. Rows that never counted (joins, quits, nick,
+    /// topic and mode changes) sit among them, so a plain count back from
+    /// the newest row drifted (#406). `Some(0)` when the counted rows were
+    /// trimmed away with old scrollback.
+    pub(crate) fn first_unread_index(&self) -> Option<usize> {
+        let mut remaining = self.unread;
+        if remaining == 0 {
+            return None;
+        }
+        for (index, message) in self.messages.iter().enumerate().rev() {
+            if message.counts_unread {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Some(index);
+                }
+            }
+        }
+        Some(0)
+    }
+
     /// How many of the unread messages mention the user.
     pub(crate) fn unread_mentions(&self) -> usize {
+        self.first_unread_index().map_or(0, |first| {
+            self.messages
+                .iter()
+                .skip(first)
+                .filter(|message| message.counts_unread && message.is_highlight)
+                .count()
+        })
+    }
+
+    /// How many rows after `position` counted as unread.
+    pub(crate) fn unread_rows_after(&self, position: usize) -> usize {
         self.messages
             .iter()
-            .rev()
-            .take(self.unread)
-            .filter(|message| message.is_highlight)
+            .skip(position + 1)
+            .filter(|message| message.counts_unread)
             .count()
     }
 
@@ -1921,13 +1961,16 @@ impl Channel {
     /// Append a message, trimming the scrollback to at most `max` messages.
     /// Used by callers that push directly to `messages` (e.g. Quit/Nick loops
     /// over all channels) so they respect the same cap as add_message_to_channel.
-    pub fn push_trimmed(&mut self, msg: ChatMessage, max: usize) {
+    /// Append `msg`, dropping the oldest rows beyond `max`. A message whose
+    /// msgid is already here is a duplicate and is not added: returns
+    /// whether it was.
+    pub fn push_trimmed(&mut self, msg: ChatMessage, max: usize) -> bool {
         if msg.msgid.as_ref().is_some_and(|msgid| {
             self.messages
                 .iter()
                 .any(|existing| existing.msgid.as_ref() == Some(msgid))
         }) {
-            return;
+            return false;
         }
         self.messages.push_back(msg);
         if max > 0 {
@@ -1935,6 +1978,7 @@ impl Channel {
                 self.messages.pop_front();
             }
         }
+        true
     }
 
     pub fn redact_message(&mut self, msgid: &str) -> bool {
@@ -2234,6 +2278,7 @@ mod tests {
         for (index, text) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
             let mut message = ChatMessage::new_fmt("bob", text, "short");
             message.is_highlight = index == 0 || index == 4;
+            message.counts_unread = true;
             channel.messages.push_back(message);
         }
         channel.unread = 3;

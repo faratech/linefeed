@@ -3247,6 +3247,20 @@ impl Session {
         } else {
             Vec::new()
         };
+        // Catch-up arrivals merge in by time, not only at the end: mark the
+        // rows that count so the unread ones can be found wherever they land.
+        let arrivals_unread = !arrivals.is_empty()
+            && !(self.window_focused
+                && self.current_target_is(&batch.target)
+                && self.reading_conversation == self.current_conversation);
+        if arrivals_unread {
+            for row in messages
+                .iter_mut()
+                .filter(|row| !row.is_system && !self.sender_is_self(&row.sender))
+            {
+                row.counts_unread = true;
+            }
+        }
         history.extend(messages.drain(..));
 
         if let Some(channel) = self.conversations.get_mut(&key) {
@@ -3276,11 +3290,7 @@ impl Session {
         }
         self.refresh_reply_previews(&key);
         if !arrivals.is_empty() {
-            if !(self.window_focused
-                && self.current_target_is(&batch.target)
-                && self.reading_conversation == self.current_conversation)
-                && let Some(channel) = self.conversations.get_mut(&key)
-            {
+            if arrivals_unread && let Some(channel) = self.conversations.get_mut(&key) {
                 channel.unread = channel.unread.saturating_add(arrivals.len());
             }
             self.notify_history_arrivals(&batch.target, &arrivals);
@@ -7851,8 +7861,11 @@ impl Session {
             && self.reading_conversation == self.current_conversation
             && !self.timeline.borrow().restore_pending;
         if let Some(ch) = self.conversations.get_mut(&key) {
-            ch.push_trimmed(msg, self.max_scrollback);
-            if !seen {
+            let mut msg = msg;
+            msg.counts_unread = !seen;
+            // A duplicate the scrollback already holds is dropped, and must
+            // not count either.
+            if ch.push_trimmed(msg, self.max_scrollback) && !seen {
                 ch.unread += 1;
             }
         }
@@ -8998,7 +9011,7 @@ impl Session {
     /// newer message arrived while the newest ones are on screen). Messages
     /// read as they arrive therefore never get one, and a new absence marks
     /// its own messages rather than keeping the old position.
-    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, unread: usize) {
+    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, first_unread: Option<usize>) {
         let Some(newest) = msgs.back() else {
             return;
         };
@@ -9029,12 +9042,12 @@ impl Session {
             }
         }
         if self.timeline.borrow().entry_read_boundary.is_none()
-            && unread > 0
-            && unread < msgs.len()
+            && let Some(first) = first_unread.filter(|first| *first > 0)
+            && let Some(before) = msgs.get(first - 1)
             && let Some(target) = self.current_target_name()
         {
             self.timeline.borrow_mut().entry_read_boundary =
-                Some(self.live_message_reference(target, &msgs[msgs.len() - unread - 1]));
+                Some(self.live_message_reference(target, before));
         }
     }
 
@@ -9070,14 +9083,13 @@ impl Session {
                 total_rows: 0,
             };
         };
-        let unread = self
+        let first_unread = self
             .current_target_name()
             .and_then(|target| self.conversations.get(target))
-            .map_or(0, |channel| channel.unread);
-        self.settle_read_boundary(msgs, unread);
-        let unread_from_start = unread > 0
-            && unread >= msgs.len()
-            && self.timeline.borrow().entry_read_boundary.is_none();
+            .and_then(Channel::first_unread_index);
+        self.settle_read_boundary(msgs, first_unread);
+        let unread_from_start =
+            first_unread == Some(0) && self.timeline.borrow().entry_read_boundary.is_none();
         let my_nick = self.my_nick.clone();
         let stick = self
             .timeline
@@ -15094,6 +15106,37 @@ pub(crate) mod tests {
             );
         }
         app.handle_incoming_message(IrcMessage::parse(&format!(":{prefix} BATCH -{id}")).unwrap());
+    }
+
+    #[test]
+    fn a_quit_after_a_mention_keeps_the_badge_and_the_unread_start_on_it() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".to_string(), true);
+        for line in [
+            ":me!u@h JOIN #chan",
+            ":carol!c@h JOIN #chan",
+            ":dave!d@h PRIVMSG #chan :read earlier",
+        ] {
+            app.handle_incoming_message(IrcMessage::parse(line).unwrap());
+        }
+        app.conversations.get_mut("#chan").unwrap().unread = 0;
+
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@h PRIVMSG #chan :me: look at this").unwrap(),
+        );
+        app.handle_incoming_message(IrcMessage::parse(":carol!c@h QUIT :bye").unwrap());
+        app.handle_incoming_message(IrcMessage::parse(":dave!d@h NICK dan").unwrap());
+
+        let channel = &app.conversations["#chan"];
+        assert_eq!(channel.unread, 1);
+        assert_eq!(
+            channel.unread_mentions(),
+            1,
+            "the quit hid the mention (#406)"
+        );
+        let first = channel.first_unread_index().unwrap();
+        assert!(channel.messages[first].content.contains("look at this"));
+        assert!(channel.messages[first - 1].content.contains("read earlier"));
     }
 
     #[test]
