@@ -1185,10 +1185,21 @@ fn scrub_journal_file(path: &Path, targets: &ScrubTargets) -> Result<Option<Sha2
     if targets.is_empty() || !rewrite_journal(path, targets, &mut std::io::sink(), true)? {
         return Ok(None);
     }
-    let temporary = path.with_extension("jsonl.scrub");
+    #[cfg(test)]
+    if OBSTRUCTED_SCRUBS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|obstructed| obstructed == path)
+    {
+        return Err("the test obstructed this rewrite".into());
+    }
+    // A name of its own, created exclusively: two writers sharing one fixed
+    // name could interleave their copies, or remove each other's (#417).
+    let temporary = path.with_extension(format!("jsonl.{}.scrub", new_record_id()));
     let result = (|| -> Result<Sha256, String> {
         let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(true);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1222,12 +1233,30 @@ fn scrub_journal_file(path: &Path, targets: &ScrubTargets) -> Result<Option<Sha2
     }
 }
 
+/// Journals whose rewrite fails, so tests can exercise a failed scrub: the
+/// temporary name is random, and the tests may run as root.
+#[cfg(test)]
+static OBSTRUCTED_SCRUBS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A temporary copy untouched this long belongs to a rewrite that died: no
+/// live rewrite takes an hour, and another instance's may still be running.
+const STALE_SCRUB_AGE: Duration = Duration::from_secs(60 * 60);
+
 /// Interrupted rewrites leave a temporary copy beside the intact original.
-/// Only `.jsonl` files are journals, so it is never replayed; remove it.
+/// Only `.jsonl` files are journals, so it is never replayed; remove it once
+/// it is old enough that no writer can still own it (#417).
 fn remove_stale_scrub_files(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
-        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-            if path.extension().is_some_and(|ext| ext == "scrub") {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let stale = entry
+                .metadata()
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE_SCRUB_AGE);
+            if stale && path.extension().is_some_and(|ext| ext == "scrub") {
                 let _ = fs::remove_file(path);
             }
         }
@@ -2807,6 +2836,26 @@ mod tests {
         );
     }
 
+    fn scrub_leftovers(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "scrub"))
+            .collect()
+    }
+    fn obstruct_scrub(journal: &Path) {
+        OBSTRUCTED_SCRUBS
+            .lock()
+            .unwrap()
+            .push(journal.to_path_buf());
+    }
+    fn clear_scrub_obstruction(journal: &Path) {
+        OBSTRUCTED_SCRUBS
+            .lock()
+            .unwrap()
+            .retain(|obstructed| obstructed != journal);
+    }
     fn journal_files(root: &Scratch) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(root.0.join("archive"))
             .unwrap()
@@ -3075,7 +3124,7 @@ mod tests {
         // Nothing left to remove: a second pass leaves the file alone.
         assert!(scrub_journal_file(&path, &targets).unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), after_bytes);
-        assert!(!path.with_extension("jsonl.scrub").exists());
+        assert!(scrub_leftovers(path.parent().unwrap()).is_empty());
     }
 
     #[test]
@@ -3103,7 +3152,7 @@ mod tests {
         assert!(scrub_journal_file(&path, &targets).unwrap().is_none());
         assert_eq!(SCRUB_PARSES.with(|count| count.get()), 0);
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!path.with_extension("jsonl.scrub").exists());
+        assert!(scrub_leftovers(path.parent().unwrap()).is_empty());
 
         // With one real target only the lines that mention it are parsed, and a
         // msgid needing JSON escapes is still found.
@@ -3175,8 +3224,7 @@ mod tests {
         assert!(service.client.upsert(secret.clone()));
         synced(&service);
         let journal_path = journal_files(&root).remove(0);
-        let obstruction = journal_path.with_extension("jsonl.scrub");
-        fs::create_dir(&obstruction).unwrap();
+        obstruct_scrub(&journal_path);
         service
             .client
             .redact(secret.conversation.clone(), "one".into());
@@ -3218,7 +3266,7 @@ mod tests {
             &fs::read(&journal_path).unwrap(),
             "hunter2-repeat-marker"
         ));
-        fs::remove_dir(&obstruction).unwrap();
+        clear_scrub_obstruction(&journal_path);
     }
 
     #[test]
@@ -3230,8 +3278,7 @@ mod tests {
         synced(&service);
         let journal = journal_files(&root).remove(0);
         let before = fs::read(&journal).unwrap();
-        // A directory where the temporary copy belongs makes the rewrite fail.
-        fs::create_dir(journal.with_extension("jsonl.scrub")).unwrap();
+        obstruct_scrub(&journal);
         service
             .client
             .redact(secret.conversation.clone(), "one".into());
@@ -3259,7 +3306,7 @@ mod tests {
         drop(service);
 
         // The next start retries and, with the obstruction gone, erases it.
-        fs::remove_dir(journal.with_extension("jsonl.scrub")).unwrap();
+        clear_scrub_obstruction(&journal);
         let reopened = ArchiveService::open(&root.0);
         synced(&reopened);
         assert!(!contains(&journal_bytes(&root), "hunter2-failure-marker"));
@@ -3277,13 +3324,26 @@ mod tests {
         drop(first);
         let journal = journal_files(&root).remove(0);
         let original = fs::read(&journal).unwrap();
-        // A crash after writing part of the replacement and before the rename.
-        let stale = journal.with_extension("jsonl.scrub");
+        // A crash after writing part of the replacement and before the rename,
+        // over an hour ago; and another writer's copy that is still fresh.
+        let stale = journal.with_extension(format!("jsonl.{}.scrub", new_record_id()));
         fs::write(&stale, b"{\"event\":\"upsert\",\"half written").unwrap();
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * STALE_SCRUB_AGE)
+            .unwrap();
+        let live = journal.with_extension(format!("jsonl.{}.scrub", new_record_id()));
+        fs::write(&live, b"another instance is writing this").unwrap();
 
         let reopened = ArchiveService::open(&root.0);
         synced(&reopened);
         assert!(!stale.exists());
+        assert!(
+            live.exists(),
+            "a fresh copy may belong to a live rewrite (#417)"
+        );
         assert_eq!(fs::read(&journal).unwrap(), original);
         let found = context_of(&reopened, &kept);
         assert!(found.len() == 1 && found[0].body == "kept-marker");
