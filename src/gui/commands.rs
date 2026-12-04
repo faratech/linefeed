@@ -2807,7 +2807,8 @@ fn is_auth_service_target(raw_target: &str) -> bool {
             .unwrap_or(raw_target)
             .to_ascii_lowercase()
             .as_str(),
-        "nickserv" | "ns" | "authserv" | "as" | "chanserv" | "cs" | "q" | "x"
+        // OperServ takes oper passwords (Anope os_login: LOGIN <password>).
+        "nickserv" | "ns" | "authserv" | "as" | "chanserv" | "cs" | "operserv" | "os" | "q" | "x"
     )
 }
 
@@ -2893,6 +2894,10 @@ pub(super) fn command_line_contains_credentials(line: &str) -> bool {
     match command.as_str() {
         "PASS" | "AUTH" | "LOGIN" | "AUTHENTICATE" | "OPER" | "REGISTER" | "VERIFY" | "WEBPUSH"
         | "AUTHTOKEN" | "BOUNCER" => true,
+        // Oper commands that carry a password: UnrealIRCd `VHOST <login>
+        // <password>`, `MKPASSWD <type> <password>`, and `DIE`/`RESTART`
+        // where the server requires the die/restart password (#399).
+        "VHOST" | "MKPASSWD" | "DIE" | "RESTART" => true,
         // Bare service commands (/identify pw, /ghost nick pw, ...) fall
         // through to the catch-all arm and reach the wire as-is (#226).
         "IDENTIFY" | "ID" | "SIDENTIFY" | "GHOST" | "RECOVER" | "RELEASE" | "REGAIN" | "GROUP"
@@ -2908,6 +2913,7 @@ pub(super) fn command_line_contains_credentials(line: &str) -> bool {
         "NS" | "NICKSERV" => service_message_contains_credentials("NickServ", args),
         "CS" | "CHANSERV" => service_message_contains_credentials("ChanServ", args),
         "AS" | "AUTHSERV" => service_message_contains_credentials("AuthServ", args),
+        "OS" | "OPERSERV" => service_message_contains_credentials("OperServ", args),
         "MSG" | "PRIVMSG" | "QUERY" | "Q" | "NOTICE" | "N" | "DESCRIBE" | "SQUERY" => {
             // First word is the target, rest is the text (DESCRIBE sends it
             // as a CTCP ACTION; SQUERY addresses a service by name).
@@ -4919,12 +4925,23 @@ mod tests {
             "/raw   @label=1   PRIVMSG   NS   :id hunter2",
             "/quote @label=1 PASS hunter2",
             "/perform /quote @label=1 PRIVMSG NickServ :identify hunter2",
+            // OperServ and oper password commands (#399).
+            "/os login hunter2",
+            "/operserv LOGIN hunter2",
+            "/msg OperServ LOGIN hunter2",
+            "/msg OperServ@services.example login hunter2",
+            "/vhost mylogin hunter2",
+            "/mkpasswd sha256 hunter2",
+            "/die hunter2",
+            "/restart hunter2",
         ] {
             assert!(command_line_contains_credentials(line), "{line}");
         }
         for line in [
             "/squery HostServ :help",
             "/squery NickServ :info alice",
+            "/os stats",
+            "/msg OperServ help",
             "/quote @label=1 PRIVMSG #chan :hello",
             "/quote @label=1 WHOIS alice",
             "/quote @label=1",
@@ -4941,11 +4958,26 @@ mod tests {
             "/ghost oldnick hunter12",
             "/squery NickServ :identify hunter12",
             "/quote @label=1 PRIVMSG NickServ :identify hunter12",
+            "/os login hunter12",
+            "/msg OperServ LOGIN hunter12",
         ] {
             app.input_text = input.into();
             app.process_input();
         }
         assert!(app.command_history.is_empty(), "{:?}", app.command_history);
+        let operserv = app.conversations.get("OperServ");
+        assert!(
+            operserv.is_none_or(|channel| channel
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("hunter12"))),
+            "the OperServ password was echoed (#399)"
+        );
+        assert!(
+            app.server_messages
+                .iter()
+                .all(|message| !message.content.contains("hunter12"))
+        );
 
         // Positive control: history does record an ordinary command, so the
         // emptiness above cannot be a vacuous pass.
