@@ -1305,13 +1305,18 @@ impl Session {
         is_highlight: bool,
         message: &ChatMessage,
     ) {
+        // A replay of a message already shown never notifies again. The
+        // lookup follows the casemapping: a query tab `bob` holds what `Bob`
+        // sends (#415).
         if message.msgid.as_ref().is_some_and(|id| {
-            self.conversations.get(target_name).is_some_and(|channel| {
-                channel
-                    .messages
-                    .iter()
-                    .any(|message| message.msgid.as_ref() == Some(id))
-            })
+            self.id_for_target(target_name)
+                .and_then(|conversation| self.conversation_channel(conversation))
+                .is_some_and(|channel| {
+                    channel
+                        .messages
+                        .iter()
+                        .any(|message| message.msgid.as_ref() == Some(id))
+                })
         }) {
             return;
         }
@@ -14912,6 +14917,26 @@ pub(crate) mod tests {
             );
         }
         app.handle_incoming_message(IrcMessage::parse(&format!(":{prefix} BATCH -{id}")).unwrap());
+    }
+
+    #[test]
+    fn a_replayed_private_message_in_another_case_does_not_notify_twice() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".to_string(), true);
+        app.handle_incoming_message(
+            IrcMessage::parse("@msgid=abc :bob!u@h PRIVMSG me :hello there").unwrap(),
+        );
+        assert_eq!(notified(&app).len(), 1);
+
+        // The same message again, its sender spelled differently.
+        app.handle_incoming_message(
+            IrcMessage::parse("@msgid=abc :Bob!u@h PRIVMSG me :hello there").unwrap(),
+        );
+        assert_eq!(
+            notified(&app).len(),
+            1,
+            "notified twice for one message (#415)"
+        );
     }
 
     #[test]
