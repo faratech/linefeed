@@ -358,6 +358,7 @@ impl super::App {
                     .window_switcher
                     .selected
                     .min(candidates.len().saturating_sub(1));
+                let mut moved = false;
                 if interactive {
                     ui.input_mut(|input| {
                         if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
@@ -368,6 +369,7 @@ impl super::App {
                         {
                             self.window_switcher.selected =
                                 (self.window_switcher.selected + 1) % candidates.len();
+                            moved = true;
                         }
                         if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
                             && !candidates.is_empty()
@@ -375,6 +377,7 @@ impl super::App {
                             self.window_switcher.selected =
                                 (self.window_switcher.selected + candidates.len() - 1)
                                     % candidates.len();
+                            moved = true;
                         }
                         if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                             chosen = candidates
@@ -392,12 +395,7 @@ impl super::App {
                             if interactive && response.clicked() {
                                 chosen = Some(*key);
                             }
-                            if index == self.window_switcher.selected
-                                && ctx.input(|input| {
-                                    input.key_pressed(egui::Key::ArrowDown)
-                                        || input.key_pressed(egui::Key::ArrowUp)
-                                })
-                            {
+                            if index == self.window_switcher.selected && moved {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
                         }

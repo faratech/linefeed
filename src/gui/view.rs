@@ -482,6 +482,8 @@ impl Session {
                 history_up = Self::consume_plain_composer_key(ui, egui::Key::ArrowUp);
                 history_down = Self::consume_plain_composer_key(ui, egui::Key::ArrowDown);
             }
+        } else {
+            self.composer.ime_active = false;
         }
         let input_font = match metrics.message_font {
             super::theme::MessageFont::Proportional => egui::TextStyle::Body,
@@ -584,6 +586,7 @@ impl Session {
             }
         }
         if output.response.lost_focus() {
+            self.composer.ime_active = false;
             self.share_typing("done", true);
         }
         self.input_had_focus = output.response.has_focus();

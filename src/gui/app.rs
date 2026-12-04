@@ -658,7 +658,7 @@ impl App {
         self.sessions[index].commit_upload_settings();
         let session = &self.sessions[index];
         session.export_config(&mut self.settings);
-        if session.session_from_form().is_ok() {
+        if session.form_profile.is_none() && session.session_from_form().is_ok() {
             session.export_form(&mut self.settings);
         }
         self.save_settings();
@@ -2016,6 +2016,7 @@ impl App {
     // ----- dialogs --------------------------------------------------------
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.draw_activity(ctx, None);
         if self.global_dialog_window().is_none() {
             self.show_global_dialogs(ctx);
         }
@@ -2035,7 +2036,6 @@ impl App {
 
     /// Settings also owns connection setup; no separate Connect window is drawn.
     fn show_global_dialogs(&mut self, ctx: &egui::Context) {
-        self.draw_activity(ctx, self.global_dialog_owner);
         self.route_connection_editor();
         self.show_history_windows(ctx);
         self.show_uploads(ctx);
@@ -3329,11 +3329,12 @@ impl App {
             }
             let id = detached_viewport_id(&key);
             let result = ctx.show_viewport_immediate(id, builder, |ui, class| {
-                let (close_requested, is_focused, outer, inner, any_input, pressed) =
+                let (close_requested, is_focused, minimized, outer, inner, any_input, pressed) =
                     ui.ctx().input(|i| {
                         (
                             i.viewport().close_requested(),
                             i.focused,
+                            i.viewport().minimized.unwrap_or(false),
                             i.viewport().outer_rect,
                             i.viewport().inner_rect,
                             !i.keys_down.is_empty() || i.pointer.any_pressed(),
@@ -3379,6 +3380,7 @@ impl App {
                 (
                     close_requested,
                     is_focused,
+                    minimized,
                     outer,
                     inner,
                     any_input,
@@ -3390,6 +3392,7 @@ impl App {
             let (
                 close_requested,
                 is_focused,
+                minimized,
                 outer,
                 inner,
                 any_input,
@@ -3401,9 +3404,13 @@ impl App {
                 shortcuts.push((key, window_shortcuts));
             }
             let mut moved = false;
-            if let Some(window) = self.windows.get_mut(&key) {
-                let pos = outer.map(|r| r.min);
-                let size = inner.map(|r| r.size());
+            if !minimized
+                && let Some(window) = self.windows.get_mut(&key)
+            {
+                let pos = outer.map(|r| r.min).filter(|p| p.is_finite());
+                let size = inner
+                    .map(|r| r.size())
+                    .filter(|s| s.is_finite() && s.x > 0.0 && s.y > 0.0);
                 if pos.is_some() && window.os_pos != pos {
                     window.os_pos = pos;
                     moved = true;

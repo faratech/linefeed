@@ -204,6 +204,7 @@ impl Session {
     }
 
     pub(super) fn note_account_whois_sent(&mut self, requests: Vec<AccountWhois>) {
+        const MAX_PENDING_WHOIS: usize = 256;
         let group = self
             .account_history
             .next_probe
@@ -217,6 +218,9 @@ impl Session {
                 .expect("account verification IDs exhausted");
             request.id = self.account_history.next_probe;
             request.group = group;
+            while self.account_history.whois.len() >= MAX_PENDING_WHOIS {
+                self.account_history.whois.pop_front();
+            }
             self.account_history.whois.push_back(request);
         }
     }
@@ -1527,5 +1531,28 @@ mod tests {
         app.run_timed_tasks();
         assert!(drain(&mut rx).is_empty());
         assert_eq!(app.server_messages.len(), before);
+    }
+
+    #[test]
+    fn account_whois_queue_is_bounded_when_replies_are_dropped() {
+        let mut app = Session::with_settings(Settings {
+            logging_enabled: false,
+            logging_load_history: false,
+            ..Default::default()
+        });
+        for i in 0..300 {
+            app.note_account_whois_sent(vec![AccountWhois {
+                id: 0,
+                group: 0,
+                server: None,
+                target: format!("nick{i}"),
+                label: None,
+            }]);
+        }
+        assert!(app.account_history.whois.len() <= 256);
+        assert_eq!(
+            app.account_history.whois.back().unwrap().target,
+            "nick299"
+        );
     }
 }

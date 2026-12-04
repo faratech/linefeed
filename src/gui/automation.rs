@@ -461,6 +461,23 @@ impl Session {
                 super::commands::service_message_contains_credentials(target, input)
             });
         }
+        if let Some(rest) = input.strip_prefix("//")
+            && !rest.is_empty()
+            && self.draft_is_sensitive_for(target, &input[1..])
+        {
+            return true;
+        }
+        let command_line = input.strip_prefix('/').unwrap_or(input);
+        if let Some((word, args)) = command_line.split_once(char::is_whitespace) {
+            let args = args.trim_start();
+            if word.eq_ignore_ascii_case("PERFORM")
+                && !args.is_empty()
+                && !args.eq_ignore_ascii_case("clear")
+                && self.draft_is_sensitive_for(target, args)
+            {
+                return true;
+            }
+        }
         self.command_plan_for_target(input, target)
             .map_or(true, |plan| plan.sensitive)
     }
@@ -1508,5 +1525,36 @@ mod persistence_tests {
             b"second broken"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn doubled_slash_and_perform_credential_aliases_are_sensitive_and_blocked() {
+        let mut session = super::Session::with_settings(crate::gui::Settings {
+            logging_enabled: false,
+            logging_load_history: false,
+            ..Default::default()
+        });
+        std::sync::Arc::make_mut(&mut session.automation)
+            .aliases
+            .push(AliasDef {
+            id: "mylogin".into(),
+            name: "mylogin".into(),
+            scope: None,
+            steps: vec!["/ns IDENTIFY $1".into()],
+        });
+        assert!(session.draft_is_sensitive("//mylogin hunter2"));
+        assert!(session.draft_is_sensitive("/perform /mylogin hunter2"));
+        assert!(!session.draft_is_sensitive("//hello world"));
+        assert!(!session.draft_is_sensitive("/perform /join #rust"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.test_set_registered(tx);
+        session.ensure_target("#public");
+        session.select_target("#public");
+        session.process_command("//mylogin hunter2");
+        assert!(
+            rx.try_recv().is_err(),
+            "doubled-slash credential alias must not be sent to channel"
+        );
     }
 }

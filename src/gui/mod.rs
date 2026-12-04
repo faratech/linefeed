@@ -328,6 +328,7 @@ struct MultilineBatch {
     is_notice: bool,
     parent_history: Option<String>,
     server_time: Option<String>,
+    server_time_epoch: Option<u64>,
     msgid: Option<String>,
     account: Option<String>,
     oper: Option<String>,
@@ -1958,6 +1959,21 @@ impl Session {
             .drain()
             .map(|(channel, key)| (self.network_support.canonicalize(&channel), key))
             .collect();
+        self.known_users = self
+            .known_users
+            .drain()
+            .map(|(_, identity)| (self.network_support.canonicalize(&identity.nick), identity))
+            .collect();
+        self.monitored_users = self
+            .monitored_users
+            .drain()
+            .map(|nick| self.network_support.canonicalize(&nick))
+            .collect();
+        self.bouncer_retired_targets = self
+            .bouncer_retired_targets
+            .drain()
+            .map(|target| self.network_support.canonicalize(&target))
+            .collect();
     }
 
     fn reset_connection_support(&mut self) {
@@ -2748,12 +2764,21 @@ impl Session {
         } else {
             ChatMessage::new_fmt(&batch.sender, content, fmt)
         }
+        .with_server_time(
+            batch
+                .server_time_epoch
+                .map(|epoch| epoch_time_formatted(epoch, fmt)),
+        )
         .with_irc_metadata(batch.server_time, batch.msgid, batch.account)
         .with_oper(batch.oper)
         .with_reply_to(batch.reply_to);
 
         if let Some(history_batch) = batch.parent_history {
             self.queue_chathistory_message(&history_batch, message.without_logging());
+            return;
+        }
+        if self.is_server_mask(&target) {
+            self.add_server_message(message);
             return;
         }
 
@@ -2790,6 +2815,7 @@ impl Session {
         {
             return false;
         }
+        let mapping = self.network_support.case_mapping;
         let Some(channel) = self.channel_mut(target) else {
             return false;
         };
@@ -2804,7 +2830,7 @@ impl Session {
                 && !candidate.is_system
                 && candidate.msgid.is_none()
                 && candidate.server_time.is_none()
-                && candidate.sender.eq_ignore_ascii_case(&echoed.sender)
+                && mapping.eq(&candidate.sender, &echoed.sender)
                 && candidate.content == echoed.content
                 && candidate.is_action == echoed.is_action
         }) else {
@@ -5007,6 +5033,7 @@ impl Session {
             }
         }
         let old_identity_key = self.network_support.canonicalize(old_nick);
+        let new_key = self.network_support.canonicalize(new_nick);
         if let Some(mut identity) = self.known_users.remove(&old_identity_key) {
             identity.nick = new_nick.to_string();
             // The server only lets a user take a free nick, so anything
@@ -5014,8 +5041,9 @@ impl Session {
             // holder: the renamed user's identity replaces it whole. Mixing
             // the two let /ban build a mask from someone else's user@host
             // (#413).
-            let new_key = self.network_support.canonicalize(new_nick);
             self.known_users.insert(new_key, identity);
+        } else {
+            self.known_users.remove(&new_key);
         }
         if self.monitored_users.remove(&old_identity_key) {
             self.monitored_users
@@ -6225,6 +6253,7 @@ impl Session {
                                 is_notice: false,
                                 parent_history,
                                 server_time: msg.get_server_time_raw(),
+                                server_time_epoch: msg.get_server_time(),
                                 msgid: msg.get_msgid(),
                                 account: msg.get_account(),
                                 oper: msg.get_oper(),
@@ -8304,6 +8333,16 @@ impl Session {
             .multiline_max_lines
             .is_some_and(|max| lines.len() > max)
         {
+            if sent_lines > message_ui::MAX_FALLBACK_LINES {
+                self.add_message_to_current(
+                    ChatMessage::system_fmt(
+                        &message_ui::SendError::TooManyLines.to_string(),
+                        &self.timestamp_format,
+                    )
+                    .without_logging(),
+                );
+                return TextSendOutcome::default();
+            }
             return self.send_text_parts(command, target, chunks, sensitive);
         }
         let mut wire = vec![IrcCommand::Batch(
@@ -16915,5 +16954,124 @@ mod conversation_identity_tests {
         assert!(!session.conversation_channel(original).unwrap().joined);
         session.request_reconnect_after_close("Reconnecting");
         assert_eq!(session.id_for_target("#room"), Some(original));
+    }
+
+    #[test]
+    fn multiline_batch_applies_server_time_and_routes_server_masks() {
+        let mut session = session();
+        session.timestamp_format = "%H:%M:%S".into();
+        let chat = session.ensure_target("#chat");
+        let epoch = 1_700_000_000u64;
+        let expected_ts = epoch_time_formatted(epoch, &session.timestamp_format);
+        session.handle_incoming_message(
+            IrcMessage::parse(
+                "@time=2023-11-14T22:13:20.000Z :alice!a@h BATCH +m1 draft/multiline #chat",
+            )
+            .unwrap(),
+        );
+        session.handle_incoming_message(
+            IrcMessage::parse("@batch=m1 :alice!a@h PRIVMSG #chat :line one").unwrap(),
+        );
+        session.handle_incoming_message(
+            IrcMessage::parse("@batch=m1 :alice!a@h PRIVMSG #chat :line two").unwrap(),
+        );
+        session.handle_incoming_message(IrcMessage::parse(":alice!a@h BATCH -m1").unwrap());
+        let msg = session
+            .conversation_channel(chat)
+            .unwrap()
+            .messages
+            .back()
+            .unwrap();
+        assert_eq!(msg.content, "line one\nline two");
+        assert_eq!(msg.timestamp, expected_ts);
+
+        // Server-mask multiline broadcast routes to server buffer, not a query tab.
+        let before_server = session.server_messages.len();
+        session.handle_incoming_message(
+            IrcMessage::parse(":oper!o@h BATCH +m2 draft/multiline $*.example.net").unwrap(),
+        );
+        session.handle_incoming_message(
+            IrcMessage::parse("@batch=m2 :oper!o@h NOTICE $*.example.net :maintenance soon")
+                .unwrap(),
+        );
+        session.handle_incoming_message(IrcMessage::parse(":oper!o@h BATCH -m2").unwrap());
+        assert!(session.id_for_target("$*.example.net").is_none());
+        assert_eq!(session.server_messages.len(), before_server + 1);
+    }
+
+    #[test]
+    fn send_text_command_enforces_fallback_line_cap_when_multiline_max_lines_exceeded() {
+        let mut session = session();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session.test_set_registered(tx);
+        session.enabled_caps.insert("draft/multiline".into());
+        session.network_support.multiline_max_lines = Some(2);
+        let too_many = (0..=message_ui::MAX_FALLBACK_LINES)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let outcome = session.send_text_command("PRIVMSG", "#chat", &too_many, "", "");
+        assert!(!outcome.complete);
+        assert!(outcome.payloads.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn merge_server_echo_respects_negotiated_casemapping() {
+        let mut session = session();
+        session.enabled_caps.insert("echo-message".into());
+        session.network_support.case_mapping = CaseMapping::Rfc1459;
+        session.my_nick = "[alice]".into();
+        session.refresh_case_mapping_state();
+        let chat = session.ensure_target("#chat");
+        session.add_message_to_channel(
+            "#chat",
+            ChatMessage::new_fmt("[alice]", "hello", "%H:%M").with_pending_echo(),
+        );
+        let echoed = ChatMessage::new_fmt("{alice}", "hello", "%H:%M").with_irc_metadata(
+            Some("2026-01-01T00:00:00.000Z".into()),
+            Some("id-1".into()),
+            None,
+        );
+        assert!(session.merge_server_echo("#chat", &echoed));
+        let channel = session.conversation_channel(chat).unwrap();
+        assert_eq!(channel.messages.len(), 1);
+        assert!(!channel.messages[0].pending_echo);
+        assert_eq!(channel.messages[0].msgid.as_deref(), Some("id-1"));
+    }
+
+    #[test]
+    fn nick_change_drops_stale_target_identity_and_casemapping_rekeys_maps() {
+        let mut session = session();
+        session.network_support.case_mapping = CaseMapping::Ascii;
+        session.known_users.insert(
+            "bob".into(),
+            KnownUser {
+                nick: "bob".into(),
+                username: Some("olduser".into()),
+                hostname: Some("old.host".into()),
+                ..Default::default()
+            },
+        );
+        // `alice` was never in `known_users`, yet renaming into `bob` must clear stale `bob`.
+        session.apply_nick_change("alice", "bob");
+        assert!(!session.known_users.contains_key("bob"));
+
+        session.known_users.insert(
+            "[carol]".into(),
+            KnownUser {
+                nick: "[carol]".into(),
+                username: Some("c".into()),
+                hostname: Some("c.host".into()),
+                ..Default::default()
+            },
+        );
+        session.monitored_users.insert("[carol]".into());
+        session.bouncer_retired_targets.insert("#[room]".into());
+        session.network_support.case_mapping = CaseMapping::Rfc1459;
+        session.refresh_case_mapping_state();
+        assert!(session.known_users.contains_key("{carol}"));
+        assert!(session.monitored_users.contains("{carol}"));
+        assert!(session.bouncer_retired_targets.contains("#{room}"));
     }
 }

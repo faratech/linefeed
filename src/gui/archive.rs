@@ -576,7 +576,7 @@ impl JournalWriteError {
 }
 
 struct ArchiveJournal {
-    file: File,
+    file: Option<File>,
     dir: PathBuf,
     name: String,
     digest: Sha256,
@@ -584,12 +584,20 @@ struct ArchiveJournal {
 }
 impl Write for ArchiveJournal {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.file.write(bytes)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("archive journal handle is closed"))?;
+        let written = file.write(bytes)?;
         self.digest.update(&bytes[..written]);
         Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("archive journal handle is closed"))?;
+        file.flush()
     }
 }
 impl ArchiveJournal {
@@ -663,14 +671,25 @@ impl ArchiveJournal {
             .collect();
         for name in names {
             let path = self.dir.join(&name);
-            match scrub_journal_file(&path, targets) {
+            let is_active = name == self.name;
+            if is_active {
+                // Close the active handle before renaming over it so Windows
+                // non-NTFS filesystems (SMB, exFAT, FAT32) do not reject the
+                // rename while the file is still open.
+                if let Some(mut file) = self.file.take() {
+                    let _ = file.flush();
+                }
+            }
+            let result = scrub_journal_file(&path, targets);
+            if is_active {
+                self.file =
+                    Some(private_append(&path).map_err(|e| ScrubError::Fatal(e.to_string()))?);
+            }
+            match result {
                 Ok(None) => {}
                 Ok(Some(digest)) => {
                     rewritten = true;
-                    if name == self.name {
-                        // The old descriptor now names the replaced inode.
-                        self.file =
-                            private_append(&path).map_err(|e| ScrubError::Fatal(e.to_string()))?;
+                    if is_active {
                         self.digest = digest;
                     } else if let Some(entry) = self.previous.iter_mut().find(|e| e.0 == name) {
                         entry.1 = hex_digest(&digest);
@@ -689,9 +708,12 @@ impl ArchiveJournal {
     }
 
     fn sync(&mut self, db: &Connection) -> Result<(), String> {
-        self.file
-            .flush()
-            .and_then(|_| self.file.sync_data())
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| "archive journal handle is closed".to_string())?;
+        file.flush()
+            .and_then(|_| file.sync_data())
             .map_err(|e| e.to_string())?;
         let mut sources = self.previous.clone();
         sources.push((
@@ -2403,7 +2425,7 @@ fn run_archive(
             options.mode(0o600);
         }
         journal = Some(ArchiveJournal {
-            file: options.open(path).map_err(|e| e.to_string())?,
+            file: Some(options.open(path).map_err(|e| e.to_string())?),
             dir: dir.clone(),
             name,
             digest: Sha256::new(),
@@ -3010,7 +3032,7 @@ mod tests {
 
     fn write_journal(path: &Path, events: &[JournalEvent]) {
         let mut journal = ArchiveJournal {
-            file: private_append(path).unwrap(),
+            file: Some(private_append(path).unwrap()),
             dir: path.parent().unwrap().to_path_buf(),
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             digest: Sha256::new(),
@@ -3242,7 +3264,7 @@ mod tests {
         let client = ArchiveClient::default();
         client.status.lock().unwrap().error = earlier;
         let mut journal = Some(ArchiveJournal {
-            file: OpenOptions::new().append(true).open(&journal_path).unwrap(),
+            file: Some(OpenOptions::new().append(true).open(&journal_path).unwrap()),
             dir: journal_path.parent().unwrap().to_path_buf(),
             name: journal_path
                 .file_name()
@@ -3944,7 +3966,7 @@ mod tests {
         let root = Scratch::new();
         let path = root.0.join("framed.jsonl");
         let mut journal = ArchiveJournal {
-            file: private_append(&path).unwrap(),
+            file: Some(private_append(&path).unwrap()),
             dir: root.0.clone(),
             name: "framed.jsonl".into(),
             digest: Sha256::new(),
@@ -4219,5 +4241,42 @@ mod tests {
         assert!(
             matches!(receive(&full),ArchiveReply::ContextError{generation:g,..}if g==generation)
         );
+    }
+
+    #[test]
+    fn active_journal_scrub_closes_rewrites_and_reopens_for_appends() {
+        let root = Scratch::new();
+        let dir = root.0.join("journals");
+        fs::create_dir_all(&dir).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS journal_manifest(name TEXT PRIMARY KEY, sha256 TEXT NOT NULL);",
+        )
+        .unwrap();
+        let path = dir.join("active.jsonl");
+        let secret_row = record("#a", "top-secret-body", "id-secret");
+        let keep_row = record("#a", "public-body", "id-keep");
+        let mut journal = ArchiveJournal {
+            file: Some(private_append(&path).unwrap()),
+            dir: dir.clone(),
+            name: "active.jsonl".into(),
+            digest: Sha256::new(),
+            previous: Vec::new(),
+        };
+        assert!(journal.append(&upsert(&secret_row)).is_ok());
+        assert!(journal.append(&upsert(&keep_row)).is_ok());
+        let targets = ScrubTargets {
+            ids: [secret_row.id.clone()].into_iter().collect(),
+            msgids: Default::default(),
+        };
+        assert!(journal.scrub(&db, &targets).is_ok());
+        assert!(journal.file.is_some());
+        let after_row = record("#a", "after-scrub", "id-after");
+        assert!(journal.append(&upsert(&after_row)).is_ok());
+        journal.sync(&db).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("top-secret-body"));
+        assert!(contents.contains("public-body"));
+        assert!(contents.contains("after-scrub"));
     }
 }

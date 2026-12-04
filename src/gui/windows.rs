@@ -254,7 +254,7 @@ impl WindowManager {
             restore_active: layout.active,
             restore_match: None,
             dirty: false,
-            area: layout.area.and_then(rect_from_array),
+            area: layout.area.and_then(rect_from_array).filter(|r| usable_area(*r)),
             last_present: Vec::new(),
             adopted: Default::default(),
             sidebar: layout.sidebar.sanitized(),
@@ -456,14 +456,19 @@ impl WindowManager {
             return;
         }
         let scale = Vec2::new(area.width() / old.width(), area.height() / old.height());
+        if !scale.is_finite() {
+            return;
+        }
         for window in self.windows.iter_mut().filter(|w| !w.detached) {
             let Some(rect) = window.child_rect else {
                 continue;
             };
             let min = area.min + (rect.min - old.min) * scale;
             let fitted = Rect::from_min_size(min, rect.size() * scale);
-            window.child_rect = Some(fitted);
-            window.pending_place = Some(fitted);
+            if fitted.is_finite() {
+                window.child_rect = Some(fitted);
+                window.pending_place = Some(fitted);
+            }
         }
         self.dirty = true;
     }
@@ -631,7 +636,8 @@ fn rect_to_array(rect: Rect) -> [f32; 4] {
 fn rect_from_array([x, y, w, h]: [f32; 4]) -> Option<Rect> {
     let position = pos_from_array([x, y])?;
     let size = size_from_array([w, h])?;
-    Some(Rect::from_min_size(position, size))
+    let rect = Rect::from_min_size(position, size);
+    rect.is_finite().then_some(rect)
 }
 
 fn pos_from_array([x, y]: [f32; 2]) -> Option<Pos2> {
@@ -1264,5 +1270,18 @@ mod tests {
         manager.active = Some(key(1, Some("#a")));
         manager.sync(&[present(1, "net", None)]);
         assert_eq!(manager.active, None);
+    }
+
+    #[test]
+    fn overflowing_rect_and_unusable_saved_area_are_rejected() {
+        assert_eq!(rect_from_array([2e38, 0.0, 2e38, 100.0]), None);
+        let layout = LayoutFile {
+            area: Some([0.0, 0.0, 1e-38, 1e-38]),
+            ..Default::default()
+        };
+        let mut manager = WindowManager::from_layout(layout);
+        assert_eq!(manager.area, None);
+        manager.fit_to_area(area());
+        assert_eq!(manager.area, Some(area()));
     }
 }

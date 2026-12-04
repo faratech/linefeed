@@ -791,6 +791,7 @@ impl Session {
         ui.checkbox(&mut self.attention.share_typing, "Share my typing status");
         if let Some(target) = self.current_target_name().map(str::to_owned) {
             let key = self.conversation_key(&target);
+            let highlight_edit_id = ui.make_persistent_id(("conversation_highlight_terms", &key));
             ui.collapsing(format!("Notifications for {target}"),|ui| {
                 use super::attention::{AlertLevel,AlertSound};
                 // A copy is drawn and only a change is saved: opening this
@@ -798,8 +799,13 @@ impl Session {
                 self.attention.edit_rule(key,|rule|{
                 egui::ComboBox::from_id_salt("conversation_alert_level").selected_text(format!("{:?}",rule.level)).show_ui(ui,|ui|{for (value,label) in [(AlertLevel::Inherit,"Use global defaults"),(AlertLevel::Muted,"Muted"),(AlertLevel::Mentions,"Mentions only"),(AlertLevel::All,"All messages")]{ui.selectable_value(&mut rule.level,value,label);}});
                 egui::ComboBox::from_id_salt("conversation_alert_sound").selected_text(format!("Sound: {:?}",rule.sound)).show_ui(ui,|ui|{for(value,label)in[(AlertSound::Inherit,"Inherit sound"),(AlertSound::Off,"Sound off"),(AlertSound::Default,"Default sound")]{ui.selectable_value(&mut rule.sound,value,label);}});
-                let mut custom=rule.highlight_terms.is_some();if ui.checkbox(&mut custom,"Override extra highlight words").changed(){rule.highlight_terms=if custom{Some(Vec::new())}else{None};}
-                if let Some(terms)=&mut rule.highlight_terms{let mut text=terms.join(", ");if ui.text_edit_singleline(&mut text).changed(){*terms=text.split(',').map(str::trim).filter(|term|!term.is_empty()).map(str::to_owned).collect();}}
+                let mut custom=rule.highlight_terms.is_some();if ui.checkbox(&mut custom,"Override extra highlight words").changed(){rule.highlight_terms=if custom{Some(Vec::new())}else{ui.ctx().data_mut(|data|data.remove::<String>(highlight_edit_id));None};}
+                if let Some(terms)=&mut rule.highlight_terms{
+                    let mut text=ui.ctx().data_mut(|data|data.get_temp::<String>(highlight_edit_id)).unwrap_or_else(||terms.join(", "));
+                    let response=ui.add(egui::TextEdit::singleline(&mut text).id(highlight_edit_id));
+                    if response.changed(){*terms=text.split(',').map(str::trim).filter(|term|!term.is_empty()).map(str::to_owned).collect();}
+                    if response.has_focus(){ui.ctx().data_mut(|data|data.insert_temp(highlight_edit_id,text));}else{ui.ctx().data_mut(|data|data.remove::<String>(highlight_edit_id));}
+                }
                 });
                 ui.label(egui::RichText::new("Muted conversations still keep unread counts and Activity entries.").small()).on_hover_text("Your nickname is always a mention. The global notification switch controls all desktop notifications and sounds.");
             });
@@ -2680,5 +2686,41 @@ mod tests {
                 assert_eq!(app.settings_file.as_ref().unwrap().nickname, expected);
             }
         }
+    }
+
+    #[test]
+    fn saving_or_connecting_a_favorite_does_not_overwrite_quick_connect_defaults() {
+        let mut app = test_app(Settings {
+            server_host: "quick.example".into(),
+            nickname: "quicknick".into(),
+            sasl_username: "quickuser".into(),
+            sasl_password: "quickpassword".into(),
+            logging_enabled: false,
+            server_favorites: vec![ServerFavorite {
+                id: "fav-id".into(),
+                name: "Work".into(),
+                host: "work.example".into(),
+                port: "6697".into(),
+                nickname: "worknick".into(),
+                sasl_username: "workuser".into(),
+                sasl_password: "worksecret".into(),
+                ..ServerFavorite::default()
+            }],
+            ..Settings::default()
+        });
+        app.sessions[0].load_favorite(&app.settings.server_favorites[0]);
+        app.open_settings(app.sessions[0].id);
+        assert!(app.close_settings_window());
+        assert_eq!(app.settings.server_host, "quick.example");
+        assert_eq!(app.settings.sasl_username, "quickuser");
+        assert_eq!(app.settings.sasl_password, "quickpassword");
+        assert_eq!(
+            app.settings_file.as_ref().unwrap().server_host,
+            "quick.example"
+        );
+        assert_eq!(
+            app.settings_file.as_ref().unwrap().sasl_password,
+            "quickpassword"
+        );
     }
 }

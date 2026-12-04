@@ -164,11 +164,7 @@ impl Controller {
                 }
                 self.staged = Some(tx);
             } else if tx.phase == Phase::Healthy {
-                // The snapshot lives in the state dir, outside the
-                // transaction directory removed below (issue #200).
-                let _ = fs::remove_file(tx.snapshot());
-                let _ = fs::remove_dir_all(&tx.directory);
-                let _ = fs::remove_file(paths.journal());
+                cleanup_healthy_journal(&paths, &tx.attempt);
             }
         }
         let (sender, commands) = mpsc::channel();
@@ -479,6 +475,34 @@ fn stamped_check_at(
         }
     }
 }
+/// Remove a completed `Phase::Healthy` journal and its attempt files only
+/// while holding `transaction_lock`, re-reading the journal under the lock so
+/// a concurrent instance staging or arming a newer attempt cannot have its
+/// live journal deleted.
+fn cleanup_healthy_journal(paths: &Paths, expected_attempt: &str) {
+    let Ok(lock) = paths.transaction_lock() else {
+        return;
+    };
+    if install::timed_lock(&lock, false, Duration::from_millis(200)).is_err() {
+        return;
+    }
+    let Ok(current) = install::read_json::<Transaction>(&paths.journal()) else {
+        return;
+    };
+    if current.paths.target == paths.target
+        && current.paths.state == paths.state
+        && current.validate().is_ok()
+        && current.phase == Phase::Healthy
+        && current.attempt == expected_attempt
+    {
+        // The snapshot lives in the state dir, outside the
+        // transaction directory removed below (issue #200).
+        let _ = fs::remove_file(current.snapshot());
+        let _ = fs::remove_dir_all(&current.directory);
+        let _ = fs::remove_file(paths.journal());
+    }
+}
+
 /// Record that the check stamped `checked` failed, unless a later check has
 /// stamped since: that one is still in flight (or has its own outcome), and its
 /// stamp stays what the cadence rests on. Nothing is ever written back to the
@@ -1624,5 +1648,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cleanup_healthy_journal_preserves_journal_when_attempt_changed() {
+        let root = std::env::temp_dir().join(format!(
+            "linefeed-updater-healthy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let target = root.join("linefeed");
+        fs::write(&target, b"binary").unwrap();
+        let paths = Paths {
+            target: target.clone(),
+            state: state.clone(),
+        };
+        let newer = Transaction {
+            paths: paths.clone(),
+            attempt: "attempt-newer".into(),
+            directory: state.join("attempt-newer"),
+            version: "0.2.5".into(),
+            old_hash: "a".repeat(64),
+            new_hash: "b".repeat(64),
+            phase: Phase::Staged,
+            restart: false,
+            working_directory: root.clone(),
+        };
+        install::write_json(&paths.journal(), &newer).unwrap();
+        // Attempting to clean up an older Healthy attempt must not delete the newer Staged journal.
+        cleanup_healthy_journal(&paths, "attempt-older");
+        assert!(paths.journal().exists());
+        let preserved = install::read_json::<Transaction>(&paths.journal()).unwrap();
+        assert_eq!(preserved.attempt, "attempt-newer");
+        let _ = fs::remove_dir_all(&root);
     }
 }

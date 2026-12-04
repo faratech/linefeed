@@ -359,10 +359,11 @@ fn redact_for_log(line: &str) -> std::borrow::Cow<'_, str> {
     let mut words = untagged.split_whitespace();
     let verb = words.next().unwrap_or("");
     match verb.to_ascii_uppercase().as_str() {
-        "PASS" | "AUTH" | "LOGIN" | "OPER" | "WEBPUSH" | "REGISTER" | "VERIFY" | "AUTHTOKEN"
-        | "BOUNCER" | "IDENTIFY" | "ID" | "SIDENTIFY" | "GHOST" | "RECOVER" | "RELEASE"
-        | "REGAIN" | "GROUP" | "SETPASS" | "NS" | "NICKSERV" | "CS" | "CHANSERV" | "AS"
-        | "AUTHSERV" | "HS" | "HOSTSERV" | "MS" | "MEMOSERV" | "BS" | "BOTSERV"
+        "PASS" | "AUTH" | "LOGIN" | "OPER" | "VHOST" | "MKPASSWD" | "DIE" | "RESTART"
+        | "WEBPUSH" | "REGISTER" | "VERIFY" | "AUTHTOKEN" | "BOUNCER" | "IDENTIFY" | "ID"
+        | "SIDENTIFY" | "GHOST" | "RECOVER" | "RELEASE" | "REGAIN" | "GROUP" | "SETPASS" | "NS"
+        | "NICKSERV" | "CS" | "CHANSERV" | "AS" | "AUTHSERV" | "HS" | "HOSTSERV" | "MS"
+        | "MEMOSERV" | "BS" | "BOTSERV" | "OS" | "OPERSERV" | "SASLSERV" | "Q" | "X"
             if words.next().is_some() =>
         {
             format!("{verb} <redacted>").into()
@@ -2449,7 +2450,7 @@ impl IrcClient {
                         for cap in caps.split_whitespace() {
                             let name = cap_token_name(cap);
                             // Only caps we asked for and still await a reply on.
-                            if !pending_caps.contains(&name) {
+                            if !pending_caps.contains(&name) || retries.contains(&name.as_str()) {
                                 continue;
                             }
                             if requested_alone.contains(&name) {
@@ -7182,6 +7183,97 @@ mod tests {
             };
             assert!(!first_line.is_empty());
             let _ = std::fs::remove_dir_all(&directory);
+        });
+    }
+
+    #[test]
+    fn redact_for_log_hides_operserv_and_oper_password_verbs() {
+        for line in [
+            "OS LOGIN secret",
+            "OPERSERV LOGIN secret",
+            "SASLSERV AUTH user secret",
+            "Q AUTH user secret",
+            "X LOGIN user secret",
+            "VHOST user secret",
+            "MKPASSWD sha256 secret",
+            "DIE secret",
+            "RESTART secret",
+        ] {
+            let redacted = redact_for_log(line);
+            assert!(
+                !redacted.contains("secret"),
+                "expected secret redacted in {line:?}, got {redacted:?}"
+            );
+            assert!(
+                redacted.ends_with("<redacted>"),
+                "expected <redacted> suffix in {line:?}, got {redacted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_cap_in_single_nak_still_retries_individually() {
+        test_runtime().block_on(async {
+            let (client_stream, server_stream) = tokio::io::duplex(4096);
+            let (server_read, mut server_write) = tokio::io::split(server_stream);
+            let server = tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(server_read);
+                server_write
+                    .write_all(b":srv CAP * LS :sasl server-time\r\n")
+                    .await
+                    .unwrap();
+                let req = read_wire_line(&mut reader).await;
+                assert!(req.starts_with("CAP REQ"));
+                // Duplicate `sasl` token in one NAK must not finalize it as rejected.
+                server_write
+                    .write_all(b":srv CAP * NAK :sasl sasl server-time\r\n")
+                    .await
+                    .unwrap();
+                let retry1 = read_wire_line(&mut reader).await;
+                assert_eq!(retry1.trim(), "CAP REQ :sasl");
+                let retry2 = read_wire_line(&mut reader).await;
+                assert_eq!(retry2.trim(), "CAP REQ :server-time");
+                server_write
+                    .write_all(b":srv CAP * ACK :sasl\r\n:srv CAP * ACK :server-time\r\n")
+                    .await
+                    .unwrap();
+                // If `sasl` had been prematurely rejected on the duplicate NAK,
+                // the client would send `CAP END` instead of `AUTHENTICATE`.
+                let next = read_wire_line(&mut reader).await;
+                assert!(
+                    next.starts_with("AUTHENTICATE "),
+                    "expected SASL AUTHENTICATE after ACK, got {next:?}"
+                );
+                server_write
+                    .write_all(b":srv 903 tester :SASL authentication successful\r\n")
+                    .await
+                    .unwrap();
+                let end = read_wire_line(&mut reader).await;
+                assert_eq!(end.trim(), "CAP END");
+            });
+
+            let (client_read, mut client_write) = tokio::io::split(client_stream);
+            let mut reader = tokio::io::BufReader::new(client_read);
+            let (msg_tx, _msg_rx) = mpsc::channel(32);
+            let (_nick_tx, mut nick_rx) = mpsc::unbounded_channel();
+            let mut buf = Vec::new();
+            let client = IrcClient::new(ServerConfig {
+                nick: "tester".into(),
+                sasl_username: Some("u".into()),
+                sasl_password: Some("p".into()),
+                sasl_mechanism: SaslMechanism::Plain,
+                ..Default::default()
+            });
+            let _ = client
+                .do_cap_negotiation(
+                    &mut client_write,
+                    &mut reader,
+                    &msg_tx,
+                    &mut nick_rx,
+                    &mut buf,
+                )
+                .await;
+            server.await.unwrap();
         });
     }
 }

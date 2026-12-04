@@ -26,7 +26,7 @@ impl Session {
             // message "/ns identify pw" (or be echoed and logged in a
             // NickServ tab, where the leading slash hides the keyword).
             // /say remains the deliberate way to send such text.
-            if command_line_contains_credentials(text) {
+            if self.draft_is_sensitive(text) {
                 self.add_message_to_current(
                     ChatMessage::system(
                         "Not sent: this looks like a credential command typed with a doubled \
