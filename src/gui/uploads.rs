@@ -1307,23 +1307,23 @@ fn perform_upload(
             (Box::new(file), metadata.len(), mime)
         }
         Input::Image(image) => {
-            let count = image.size[0]
-                .checked_mul(image.size[1])
+            let [width, height] = image.resolution();
+            let count = width
+                .checked_mul(height)
                 .ok_or("Image dimensions are too large")?;
-            if count > 16 * 1024 * 1024 || count != image.pixels.len() {
+            if count > 16 * 1024 * 1024 || count != image.pixels().len() {
                 return Err("Clipboard image exceeds the 16 megapixel limit".into());
             }
             let mut encoded = Vec::new();
             {
-                let mut encoder =
-                    png::Encoder::new(&mut encoded, image.size[0] as u32, image.size[1] as u32);
+                let mut encoder = png::Encoder::new(&mut encoded, width as u32, height as u32);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
                 let mut writer = encoder
                     .write_header()
                     .map_err(|_| "Image encoding failed")?;
                 let pixels: Vec<u8> = image
-                    .pixels
+                    .pixels()
                     .iter()
                     .flat_map(|pixel| pixel.to_srgba_unmultiplied())
                     .collect();
