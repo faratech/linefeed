@@ -98,6 +98,27 @@ struct Attempt {
     events: Option<std::sync::mpsc::Receiver<ClientEvent>>,
     worker: WorkerThread,
     attempts: u32,
+    /// When the server welcomed this attempt.
+    registered_at: Option<Instant>,
+}
+
+/// How long a connection must stay registered before its loss starts the
+/// reconnect backoff over. A server that welcomes and then drops the client
+/// (an AKILL on connect, a flood kill) must not be retried at the base
+/// delay forever (#405).
+const STABLE_REGISTRATION: Duration = Duration::from_secs(60);
+
+impl Attempt {
+    fn attempts(&self) -> u32 {
+        if self
+            .registered_at
+            .is_some_and(|at| at.elapsed() >= STABLE_REGISTRATION)
+        {
+            0
+        } else {
+            self.attempts
+        }
+    }
 }
 
 enum AfterClose {
@@ -201,7 +222,7 @@ impl ConnectionLifecycle {
     pub(super) fn attempts(&self) -> u32 {
         match &self.phase {
             ConnectionPhase::Queued(plan) => plan.attempts,
-            ConnectionPhase::Connecting(a) | ConnectionPhase::Registered(a) => a.attempts,
+            ConnectionPhase::Connecting(a) | ConnectionPhase::Registered(a) => a.attempts(),
             ConnectionPhase::RetryWait { attempts, .. } => *attempts,
             ConnectionPhase::Closing(a) => match &a.next {
                 AfterClose::Connect(plan) => plan.attempts,
@@ -288,7 +309,7 @@ impl ConnectionLifecycle {
         let phase = std::mem::replace(&mut self.phase, ConnectionPhase::Idle);
         match phase {
             ConnectionPhase::Connecting(mut a) | ConnectionPhase::Registered(mut a) => {
-                a.attempts = 0;
+                a.registered_at.get_or_insert_with(Instant::now);
                 self.phase = ConnectionPhase::Registered(a);
                 true
             }
@@ -696,6 +717,7 @@ impl Session {
             events: Some(event_rx),
             worker: WorkerThread::Native(worker),
             attempts: plan.attempts,
+            registered_at: None,
         });
     }
 
@@ -721,12 +743,21 @@ impl Session {
             events: None,
             worker: WorkerThread::Simulated,
             attempts: 0,
+            registered_at: registered.then(Instant::now),
         };
         self.connection.phase = if registered {
             ConnectionPhase::Registered(attempt)
         } else {
             ConnectionPhase::Connecting(attempt)
         };
+    }
+    #[cfg(test)]
+    pub(crate) fn test_age_registration(&mut self, by: Duration) {
+        if let ConnectionPhase::Registered(a) = &mut self.connection.phase
+            && let Some(at) = &mut a.registered_at
+        {
+            *at -= by;
+        }
     }
     #[cfg(test)]
     pub(crate) fn test_set_registered(&mut self, tx: mpsc::UnboundedSender<IrcCommand>) {
@@ -1295,6 +1326,33 @@ pub(crate) mod tests {
         );
         assert!(!app.is_connected() && !app.is_connecting());
         assert!(!app.test_has_incoming());
+    }
+
+    #[test]
+    fn a_connection_dropped_right_after_welcome_keeps_backing_off() {
+        let mut app = app_for_port(1);
+        app.auto_reconnect = true;
+        app.max_reconnect_attempts = 5;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_connecting(tx, None);
+        app.test_set_attempts(3);
+        app.handle_incoming_message(IrcMessage::parse(":srv 001 tester :Welcome").unwrap());
+        assert!(app.is_connected());
+
+        // Killed straight after the welcome: the backoff carries on (#405).
+        app.mark_connection_lost();
+        assert_eq!(app.reconnect_attempts(), 3);
+        let short_lived = app.get_reconnect_delay();
+
+        // A connection that stayed up starts the backoff over.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_connecting(tx, None);
+        app.test_set_attempts(3);
+        app.handle_incoming_message(IrcMessage::parse(":srv 001 tester :Welcome").unwrap());
+        app.test_age_registration(STABLE_REGISTRATION);
+        app.mark_connection_lost();
+        assert_eq!(app.reconnect_attempts(), 0);
+        assert!(app.get_reconnect_delay() < short_lived);
     }
 
     #[test]
