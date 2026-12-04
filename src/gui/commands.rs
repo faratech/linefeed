@@ -1525,10 +1525,12 @@ impl Session {
             }
 
             "CYCLE" | "REJOIN" | "HOP" => {
+                // Only the first word names the channel: the rest of
+                // `/cycle #chan reason` must not become a channel key (#408).
                 let channel = if args.is_empty() {
                     self.current_target().map(str::to_string)
                 } else {
-                    Some(args.to_string())
+                    Some(split_word(args).0.to_string())
                 };
                 if let Some(ch) = channel
                     && self.is_channel_name(&ch)
@@ -3380,6 +3382,26 @@ mod tests {
         assert_eq!(
             app.conversations["#Room"].key.as_deref(),
             Some("secret-key")
+        );
+    }
+
+    #[test]
+    fn cycle_with_a_reason_parts_and_rejoins_only_the_named_channel() {
+        let (mut app, mut rx) = connected_command_app();
+        let mut channel = Channel::new();
+        channel.joined = true;
+        channel.key = Some("secret-key".into());
+        app.conversations.insert("#Room".into(), channel);
+
+        app.process_command("/cycle #Room see you");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Part("#Room".into(), Some("Cycling".into()))
+        );
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Join("#Room".into(), Some("secret-key".into()), None, None),
+            "the reason must not be sent as the channel key (#408)"
         );
     }
 
