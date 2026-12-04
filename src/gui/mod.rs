@@ -1290,6 +1290,12 @@ impl Session {
     /// (force=true), highlights only while the window is unfocused. Shared by
     /// live PRIVMSGs and completed multiline batches so both deliver alike
     /// (#289). `preview` is the already-truncated message text.
+    /// A `$`-prefixed message target is a server mask for network-wide
+    /// messages (`$*.example.net`, or `$$*.example.net` on some servers).
+    fn is_server_mask(&self, target: &str) -> bool {
+        target.starts_with('$') && !self.is_channel_name(target)
+    }
+
     fn notify_incoming_message(
         &mut self,
         sender: &str,
@@ -5187,6 +5193,13 @@ impl Session {
                     return;
                 }
 
+                // A server-wide message addresses a server mask (`$*.net`,
+                // `$$*.net`), not a conversation (#410).
+                if self.is_server_mask(&routed_target) {
+                    self.add_server_message(chat_msg);
+                    return;
+                }
+
                 // Determine target channel/query
                 let is_pm = !self.is_channel_name(&routed_target)
                     && self.identifiers_equal(&routed_target, &self.my_nick);
@@ -5314,7 +5327,11 @@ impl Session {
                     .is_none_or(|prefix| !prefix.contains('!') && !prefix.contains('@'));
                 let is_private = !self.is_channel_name(&routed_target)
                     && self.identifiers_equal(&routed_target, &self.my_nick);
-                if routed_target == "*" || !self.is_connected() || (is_private && from_server) {
+                if routed_target == "*"
+                    || !self.is_connected()
+                    || (is_private && from_server)
+                    || self.is_server_mask(&routed_target)
+                {
                     self.add_server_message(chat_msg);
                 } else {
                     // For private notices (target is our nick), route to sender's window
@@ -13928,6 +13945,36 @@ pub(crate) mod tests {
             app.conversations["#room"].messages[0].reactions[0].actors,
             ["alice"]
         );
+    }
+
+    #[test]
+    fn network_wide_messages_to_server_masks_go_to_the_server_buffer() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+
+        app.handle_incoming_message(
+            IrcMessage::parse(
+                ":Global!g@services.example NOTICE $$*.example.net :Maintenance tonight",
+            )
+            .unwrap(),
+        );
+        app.handle_incoming_message(
+            IrcMessage::parse(":oper!o@staff.example PRIVMSG $*.example.net :Hello everyone")
+                .unwrap(),
+        );
+
+        assert!(
+            app.conversations.is_empty(),
+            "no query tab named after a server mask (#410): {:?}",
+            app.conversations.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(app.server_messages.len(), 2);
+        assert!(
+            app.server_messages[0]
+                .content
+                .contains("Maintenance tonight")
+        );
+        assert!(app.server_messages[1].content.contains("Hello everyone"));
     }
 
     #[test]
