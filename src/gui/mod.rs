@@ -12654,6 +12654,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_unrecognised_top_prefix_keeps_the_users_role() {
+        let mut app = test_app();
+        app.handle_numeric(
+            RPL_ISUPPORT,
+            &[
+                "nick".into(),
+                "PREFIX=(Yqaohv)!~&@%+".into(),
+                "are supported".into(),
+            ],
+        );
+        let mut channel = Channel::new();
+        channel.set_prefix_schema(
+            &app.network_support.prefix_modes,
+            &app.network_support.user_prefixes,
+        );
+        app.conversations.insert("#room".into(), channel);
+        app.handle_numeric(
+            RPL_NAMREPLY,
+            &[
+                "nick".into(),
+                "=".into(),
+                "#room".into(),
+                "!@Alice bob".into(),
+            ],
+        );
+        app.handle_numeric(RPL_ENDOFNAMES, &["nick".into(), "#room".into()]);
+
+        let alice = app.conversations["#room"].get_user("alice").unwrap();
+        assert_eq!(alice.prefix(), "!", "the top prefix still shows");
+        assert_eq!(
+            alice.mode,
+            UserMode::Op,
+            "grouped with the operators (#414)"
+        );
+    }
+
+    #[test]
     fn common_channel_mode_lists_are_structured_and_updated_live() {
         let mut app = test_app();
         app.conversations.insert("#room".into(), Channel::new());

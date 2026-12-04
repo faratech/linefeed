@@ -1035,7 +1035,17 @@ impl ChannelUser {
                 .nth(rank)
                 .map(String::from)
                 .unwrap_or_default();
-            self.mode = UserMode::from_mode_letter(letter).unwrap_or(UserMode::Normal);
+            // The top letter sets rank and prefix; the role (the people
+            // list's group) is the highest letter that names one, so an
+            // extra top mode (`PREFIX=(Yqaohv)`) does not hide +o (#414).
+            self.mode = UserMode::from_mode_letter(letter)
+                .or_else(|| {
+                    modes
+                        .chars()
+                        .filter(|letter| self.mode_letters.contains(letter))
+                        .find_map(UserMode::from_mode_letter)
+                })
+                .unwrap_or(UserMode::Normal);
         } else {
             self.rank = usize::MAX;
             self.display_prefix.clear();
