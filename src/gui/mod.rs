@@ -5666,7 +5666,15 @@ impl Session {
                                 &self.network_support.canonicalize(channel),
                             );
                         }
-                        self.conversations.insert(channel.clone(), new_channel);
+                        // A cycled tab is refilled under the name it already
+                        // has: the store matches insertions by exact name, so
+                        // the server's spelling (`#room` for `#Room`) would
+                        // add a second conversation (#409).
+                        let name = existing_key
+                            .clone()
+                            .filter(|_| cycled)
+                            .unwrap_or_else(|| channel.clone());
+                        self.conversations.insert(name, new_channel);
                     }
                     if let Some(joined_channel) = self.channel_mut(channel) {
                         joined_channel.joined = true;

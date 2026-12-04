@@ -3442,6 +3442,34 @@ mod tests {
     }
 
     #[test]
+    fn cycle_answered_in_another_case_keeps_one_conversation() {
+        let (mut app, mut rx) = connected_command_app();
+        app.set_session_nick("me".into(), true);
+        let mut channel = Channel::new();
+        channel.joined = true;
+        app.conversations.insert("#Room".into(), channel);
+        test_select_target(&mut app, "#Room");
+        let original = app.current_conversation.unwrap();
+
+        app.process_command("/cycle");
+        while rx.try_recv().is_ok() {}
+        // The server spells the channel its own way in the echoes.
+        app.handle_incoming_message(
+            crate::irc::IrcMessage::parse(":me!u@h PART #room :Cycling").unwrap(),
+        );
+        app.handle_incoming_message(crate::irc::IrcMessage::parse(":me!u@h JOIN #room").unwrap());
+
+        assert_eq!(
+            app.conversations.len(),
+            1,
+            "a duplicate tab was created (#409)"
+        );
+        assert_eq!(app.id_for_target("#room"), Some(original));
+        assert_eq!(app.current_conversation, Some(original));
+        assert!(app.conversations["#Room"].joined);
+    }
+
+    #[test]
     fn repeated_cycle_queues_only_one_part_join_pair() {
         let (mut app, mut rx) = connected_command_app();
         let mut channel = Channel::new();
