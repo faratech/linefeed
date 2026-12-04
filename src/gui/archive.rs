@@ -2114,14 +2114,15 @@ const SCRUBBED_MARKER: i64 = 2;
 /// Remove targeted bodies from every journal. Only a failure that leaves the
 /// journal unusable is an error; otherwise the unscrubbed files are intact,
 /// the user is told, and the next start retries every known redaction.
+/// Returns whether every targeted body was erased.
 fn scrub_journals(
     db: &Connection,
     file: &mut ArchiveJournal,
     client: &ArchiveClient,
     targets: &ScrubTargets,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match file.scrub(db, targets) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(ScrubError::Failed(error)) => {
             client.status.lock().unwrap().error = Some(format!(
                 "A redacted message could not be erased from the history journal ({error}); it will be retried at the next start"
@@ -2130,7 +2131,7 @@ fn scrub_journals(
                 "DELETE FROM journal_manifest WHERE id=?1",
                 [SCRUBBED_MARKER],
             )
-            .map(|_| ())
+            .map(|_| false)
             .map_err(|e| e.to_string())
         }
         Err(ScrubError::Fatal(error)) => Err(error),
@@ -2158,9 +2159,9 @@ fn scrub_known_redactions(
         return Ok(());
     }
     let targets = ScrubTargets::for_all_redactions(db)?;
-    let before = client.status.lock().unwrap().error.clone();
-    scrub_journals(db, file, client, &targets)?;
-    if client.status.lock().unwrap().error == before {
+    // Decided by the outcome itself: the status error is never cleared, so a
+    // repeat of an earlier failure would compare equal to it (#401).
+    if scrub_journals(db, file, client, &targets)? {
         db.execute(
             "INSERT OR REPLACE INTO journal_manifest VALUES(?1,'scrubbed')",
             [SCRUBBED_MARKER],
@@ -3164,6 +3165,60 @@ mod tests {
         fs::write(&torn_only, &secret_line[..secret_line.len() - 20]).unwrap();
         assert!(scrub_journal_file(&torn_only, &targets).unwrap().is_some());
         assert!(fs::read(&torn_only).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repeated_scrub_failure_does_not_mark_the_journals_scrubbed() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        let secret = record("#a", "hunter2-repeat-marker", "one");
+        assert!(service.client.upsert(secret.clone()));
+        synced(&service);
+        let journal_path = journal_files(&root).remove(0);
+        let obstruction = journal_path.with_extension("jsonl.scrub");
+        fs::create_dir(&obstruction).unwrap();
+        service
+            .client
+            .redact(secret.conversation.clone(), "one".into());
+        synced(&service);
+        // The failure message the startup drain would already have set.
+        let earlier = service.client.status().error;
+        assert!(
+            earlier
+                .as_deref()
+                .is_some_and(|e| e.contains("could not be erased"))
+        );
+        drop(service);
+
+        let db = Connection::open(root.0.join("archive").join("index.sqlite3")).unwrap();
+        let client = ArchiveClient::default();
+        client.status.lock().unwrap().error = earlier;
+        let mut journal = Some(ArchiveJournal {
+            file: OpenOptions::new().append(true).open(&journal_path).unwrap(),
+            dir: journal_path.parent().unwrap().to_path_buf(),
+            name: journal_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            digest: Sha256::new(),
+            previous: Vec::new(),
+        });
+        // The obstruction is still there, so the same failure repeats.
+        scrub_known_redactions(&db, &mut journal, &client).unwrap();
+        let marked: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_manifest WHERE id=?1)",
+                [SCRUBBED_MARKER],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!marked, "a failed scrub was recorded as done (#401)");
+        assert!(contains(
+            &fs::read(&journal_path).unwrap(),
+            "hunter2-repeat-marker"
+        ));
+        fs::remove_dir(&obstruction).unwrap();
     }
 
     #[test]
