@@ -2633,6 +2633,22 @@ impl IrcClient {
             .await?
         {
             SaslServerEvent::Challenge(challenge) if challenge == "+" => {}
+            // SCRAM also authenticates the server, by the signature it sends
+            // after the client's proof. A success before any proof skips that
+            // check, so it is not a verified login (#404).
+            SaslServerEvent::Success if mechanism == SaslMechanism::ScramSha256 => {
+                let _ = incoming_tx.try_send(IrcMessage {
+                    tags: None,
+                    prefix: None,
+                    command: IrcCommand::Notice(
+                        "*".to_string(),
+                        "SASL SCRAM-SHA-256 success arrived before the server proved itself; not trusted"
+                            .to_string(),
+                    ),
+                    raw: String::new(),
+                });
+                return Ok(SaslAttemptOutcome::Failed);
+            }
             SaslServerEvent::Success => return Ok(SaslAttemptOutcome::Success),
             SaslServerEvent::Welcome => return Ok(SaslAttemptOutcome::Welcome),
             SaslServerEvent::Challenge(_) => {
@@ -5514,6 +5530,8 @@ mod tests {
         Normal,
         ForgedSignature,
         RepeatedFinal,
+        /// Answer the mechanism with 903 before any proof is exchanged.
+        PrematureSuccess,
     }
 
     /// Scripted SCRAM-SHA-256 server: CAP/SASL negotiation, then the full
@@ -5548,6 +5566,23 @@ mod tests {
             read_wire_line(&mut reader).await,
             "AUTHENTICATE SCRAM-SHA-256"
         );
+        if mode == ScramServerMode::PrematureSuccess {
+            write_half
+                .write_all(b":srv 903 tester :SASL authentication successful\r\n")
+                .await
+                .unwrap();
+            let Ok(next) = timeout(Duration::from_secs(1), read_wire_line(&mut reader)).await
+            else {
+                return "<nothing after the premature 903>".to_string();
+            };
+            if next == "CAP END" {
+                write_half
+                    .write_all(b":srv 001 tester :Welcome\r\n")
+                    .await
+                    .unwrap();
+            }
+            return next;
+        }
         write_half.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
 
         let client_first = authenticate_payload(&read_wire_line(&mut reader).await);
@@ -5691,6 +5726,33 @@ mod tests {
             // A forged server signature must abort the exchange, never be
             // acknowledged as a success.
             assert_eq!(server.await.unwrap(), "AUTHENTICATE *");
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("Required SASL"),
+                "unexpected error: {error}"
+            );
+        });
+    }
+
+    #[test]
+    fn scram_sha256_success_before_the_proof_exchange_is_not_trusted() {
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(scram_fake_server(
+                listener,
+                "pencil".into(),
+                ScramServerMode::PrematureSuccess,
+            ));
+            let (msg_tx, _msg_rx) = mpsc::channel(100);
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let mut client = IrcClient::new(scram_test_config(addr.port()));
+            let result = timeout(Duration::from_secs(5), client.connect(msg_tx, cmd_rx))
+                .await
+                .expect("SCRAM registration timed out");
+            // A 903 with no server signature verified proves nothing (#404):
+            // required SASL must fail instead of registering.
+            assert_ne!(server.await.unwrap(), "CAP END");
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("Required SASL"),
