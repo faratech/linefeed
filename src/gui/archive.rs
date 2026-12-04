@@ -1424,7 +1424,24 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS text_copies(generation TEXT NOT NULL,offset INTEGER NOT NULL,len INTEGER NOT NULL,
           digest TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(generation,offset,len,digest,id));
         CREATE TABLE IF NOT EXISTS journal_manifest(id INTEGER PRIMARY KEY,digest TEXT NOT NULL);
-        PRAGMA user_version=2;")
+        PRAGMA user_version=2;")?;
+    // An FTS5 delete appends a tombstone and leaves the deleted terms in the
+    // segment b-tree until a merge; PRAGMA secure_delete does not reach them,
+    // so a redacted body could be rebuilt from its trigrams. Turn on FTS5's
+    // own secure-delete, and once, when it is first enabled, purge what
+    // earlier deletes left behind (#400).
+    let secure: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM record_search_config WHERE k='secure-delete' AND v=1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !secure {
+        db.execute_batch(
+            "INSERT INTO record_search(record_search, rank) VALUES('secure-delete', 1);
+            INSERT INTO record_search(record_search) VALUES('optimize');",
+        )?;
+    }
+    Ok(())
 }
 
 fn delete_record(db: &Connection, id: &str) -> Result<(), String> {
@@ -3262,6 +3279,80 @@ mod tests {
                 assert!(!contains(&bytes, "hunter2-sqlite-marker"), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn opening_an_older_index_purges_residue_from_earlier_deletes() {
+        let root = Scratch::new();
+        let path = root.0.join("index.sqlite3");
+        let blobs = |db: &Connection| -> Vec<Vec<u8>> {
+            let mut statement = db.prepare("SELECT block FROM record_search_data").unwrap();
+            statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        {
+            // An index written before #400: deletes leave their terms behind.
+            let db = Connection::open(&path).unwrap();
+            initialize(&db).unwrap();
+            db.execute_batch(
+                "INSERT INTO record_search(record_search, rank) VALUES('secure-delete', 0);
+                INSERT INTO record_search(rowid,body_fold,sender_fold) VALUES(1,'0qzxjv7old','x');
+                DELETE FROM record_search WHERE rowid=1;",
+            )
+            .unwrap();
+            assert!(blobs(&db).iter().any(|block| contains(block, "0qz")));
+        }
+        let db = Connection::open(&path).unwrap();
+        initialize(&db).unwrap();
+        assert!(blobs(&db).iter().all(|block| !contains(block, "0qz")));
+    }
+
+    #[test]
+    fn redacted_text_leaves_no_trigrams_in_the_search_segments() {
+        // The trigram index never holds the body as one string: FTS5 stores
+        // its terms in segment leaves, the first term of a leaf in full. A
+        // plain DELETE only appends a tombstone and keeps those leaves, so a
+        // redacted body stayed recoverable term by term (#400). The body's
+        // smallest trigram ("0qz") sorts first, so it would be stored in
+        // full; with FTS5 secure-delete it is gone after the redaction.
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        let secret = record("#a", "0qzxjv7hunter2sqlitemarker", "one");
+        assert!(service.client.upsert(secret.clone()));
+        synced(&service);
+        let db = Connection::open(root.0.join("archive").join("index.sqlite3")).unwrap();
+        let blobs = |db: &Connection| -> Vec<Vec<u8>> {
+            let mut statement = db.prepare("SELECT block FROM record_search_data").unwrap();
+            statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert!(
+            blobs(&db).iter().any(|block| contains(block, "0qz")),
+            "the indexed body's first trigram is stored in a segment leaf"
+        );
+        let enabled: i64 = db
+            .query_row(
+                "SELECT v FROM record_search_config WHERE k='secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+
+        service
+            .client
+            .redact(secret.conversation.clone(), "one".into());
+        synced(&service);
+        assert!(
+            blobs(&db).iter().all(|block| !contains(block, "0qz")),
+            "a redacted body's trigrams remain in the search segments"
+        );
     }
 
     #[test]
