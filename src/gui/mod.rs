@@ -4946,31 +4946,13 @@ impl Session {
         let old_identity_key = self.network_support.canonicalize(old_nick);
         if let Some(mut identity) = self.known_users.remove(&old_identity_key) {
             identity.nick = new_nick.to_string();
+            // The server only lets a user take a free nick, so anything
+            // already recorded under the new name describes its previous
+            // holder: the renamed user's identity replaces it whole. Mixing
+            // the two let /ban build a mask from someone else's user@host
+            // (#413).
             let new_key = self.network_support.canonicalize(new_nick);
-            if let Some(existing) = self.known_users.get(&new_key) {
-                // Do not silently overwrite the destination identity (#194):
-                // keep its populated fields, fill gaps from the renamed user.
-                let mut merged = existing.clone();
-                if merged.username.is_none() {
-                    merged.username = identity.username;
-                }
-                if merged.hostname.is_none() {
-                    merged.hostname = identity.hostname;
-                }
-                if merged.account.is_none() {
-                    merged.account = identity.account;
-                }
-                if merged.realname.is_none() {
-                    merged.realname = identity.realname;
-                }
-                if merged.away.is_none() {
-                    merged.away = identity.away;
-                }
-                merged.online = merged.online || identity.online;
-                self.known_users.insert(new_key, merged);
-            } else {
-                self.known_users.insert(new_key, identity);
-            }
+            self.known_users.insert(new_key, identity);
         }
         if self.monitored_users.remove(&old_identity_key) {
             self.monitored_users
@@ -5781,11 +5763,19 @@ impl Session {
                     }
                 }
                 // A prefix without user@host must not erase what is known.
+                // Extended-join always carries the realname: there, no
+                // account is the `*` of a user who is not logged in, which
+                // clears a stale one, rather than nothing known (#413).
+                let account_update = match (account, realname) {
+                    (Some(account), _) => Some(Some(account.clone())),
+                    (None, Some(_)) => Some(None),
+                    (None, None) => None,
+                };
                 self.update_user_identity(
                     &sender,
                     username.map(Some),
                     hostname.map(Some),
-                    account.clone().map(Some),
+                    account_update,
                     realname.clone().map(Some),
                     None,
                     None,
@@ -12651,6 +12641,73 @@ pub(crate) mod tests {
         );
         assert_eq!(app.strip_status_prefix("@+#room"), "#room");
         assert_eq!(app.strip_status_prefix("+local"), "+local");
+    }
+
+    #[test]
+    fn a_nick_change_replaces_the_previous_holders_identity() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #chan").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":mallory!mal@evil.example JOIN #chan").unwrap(),
+        );
+        // Still remembered from the nick's previous holder.
+        let key = app.network_support.canonicalize("alice");
+        app.known_users.insert(
+            key.clone(),
+            KnownUser {
+                nick: "alice".into(),
+                username: Some("aliceuser".into()),
+                hostname: Some("alice.example".into()),
+                account: Some("alice".into()),
+                realname: Some("Alice".into()),
+                away: None,
+                bot: false,
+                online: false,
+            },
+        );
+
+        app.handle_incoming_message(
+            IrcMessage::parse(":mallory!mal@evil.example NICK alice").unwrap(),
+        );
+
+        let identity = &app.known_users[&key];
+        assert_eq!(identity.username.as_deref(), Some("mal"), "#413");
+        assert_eq!(identity.hostname.as_deref(), Some("evil.example"));
+        assert_eq!(
+            identity.account, None,
+            "the old holder's account is not inherited"
+        );
+        assert!(identity.online);
+    }
+
+    #[test]
+    fn an_extended_join_star_clears_a_stale_account() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #one").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #one bobacct :Bob Real").unwrap(),
+        );
+        let key = app.network_support.canonicalize("bob");
+        assert_eq!(app.known_users[&key].account.as_deref(), Some("bobacct"));
+
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #two").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #two * :Bob Real").unwrap(),
+        );
+        assert_eq!(
+            app.known_users[&key].account, None,
+            "`*` means not logged in (#413)"
+        );
+
+        // A plain JOIN carries no account information and keeps what is known.
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #one bobacct :Bob Real").unwrap(),
+        );
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #three").unwrap());
+        app.handle_incoming_message(IrcMessage::parse(":bob!b@host JOIN #three").unwrap());
+        assert_eq!(app.known_users[&key].account.as_deref(), Some("bobacct"));
     }
 
     #[test]
