@@ -300,6 +300,11 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 fn write_json_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // The state directory is the updater's own, and an interrupted write of
+    // an attempt's session snapshot leaves its credentials behind.
+    if let Some(parent) = path.parent() {
+        crate::persistence::remove_stale_temporaries(parent, "");
+    }
     let tmp = path.with_extension(format!("{}.tmp", nonce()?));
     let result = (|| {
         let mut file = new_file(&tmp)?;
@@ -1440,6 +1445,31 @@ mod tests {
         snapshot.set_input("x".repeat(size - overhead));
         assert_eq!(serde_json::to_vec(&snapshot).unwrap().len(), size);
         snapshot
+    }
+
+    #[test]
+    fn writing_state_removes_stale_session_snapshot_temporaries() {
+        let dir = std::env::temp_dir().join(format!("linefeed-state-{}", nonce().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let leftover = dir.join(format!("7.session.{}.tmp", nonce().unwrap()));
+        fs::write(&leftover, b"{\"sasl_password\":\"hunter2\"}").unwrap();
+        File::options()
+            .write(true)
+            .open(&leftover)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+        let fresh = dir.join(format!("8.session.{}.tmp", nonce().unwrap()));
+        fs::write(&fresh, b"{}").unwrap();
+
+        write_json(&dir.join("transaction.json"), &serde_json::json!({})).unwrap();
+
+        assert!(
+            !leftover.exists(),
+            "a dead write's credentials stay on disk (#402)"
+        );
+        assert!(fresh.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
