@@ -798,6 +798,26 @@ fn sts_policy_target(value: &str, current_port: u16) -> Option<(u16, u64)> {
     duration.map(|duration| (advertised_port.unwrap_or(current_port), duration))
 }
 
+/// A plaintext connection's own CAP LS advertised STS. The IRCv3 STS rules
+/// require dropping that connection and reconnecting securely before
+/// anything else is sent, SASL credentials included (#403).
+#[derive(Debug)]
+struct StsUpgradeRequired {
+    port: u16,
+}
+
+impl std::fmt::Display for StsUpgradeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Server requires a secure connection (STS) on port {}",
+            self.port
+        )
+    }
+}
+
+impl std::error::Error for StsUpgradeRequired {}
+
 /// Accumulates inbound `AUTHENTICATE` chunks per the IRCv3 SASL chunking
 /// rule: a 400-byte chunk is always followed by another chunk, a shorter
 /// chunk terminates the payload, and `+` terminates an exact multiple of
@@ -1405,76 +1425,112 @@ impl IrcClient {
         {
             return Err("Persistence profile must be 1-32 letters, digits, '_' or '-'".into());
         }
-        let addr = format_server_addr(&self.config.host, self.config.port);
-        self.emit_event(ClientEvent::Endpoint {
-            host: self.config.host.clone(),
-            port: self.config.port,
-            use_tls: self.config.use_tls,
-        });
-        tracing::info!("Connecting to {} (TLS: {})", addr, self.config.use_tls);
+        loop {
+            let addr = format_server_addr(&self.config.host, self.config.port);
+            self.emit_event(ClientEvent::Endpoint {
+                host: self.config.host.clone(),
+                port: self.config.port,
+                use_tls: self.config.use_tls,
+            });
+            tracing::info!("Connecting to {} (TLS: {})", addr, self.config.use_tls);
 
-        // Send connecting message (non-blocking)
-        let _ = incoming_tx.try_send(IrcMessage {
-            tags: None,
-            prefix: None,
-            command: IrcCommand::Notice("*".to_string(), format!("Connecting to {}...", addr)),
-            raw: String::new(),
-        });
+            // Send connecting message (non-blocking)
+            let _ = incoming_tx.try_send(IrcMessage {
+                tags: None,
+                prefix: None,
+                command: IrcCommand::Notice("*".to_string(), format!("Connecting to {}...", addr)),
+                raw: String::new(),
+            });
 
-        if incoming_tx.is_closed() {
-            return Err("Connection cancelled before TCP connect".into());
-        }
-        let connect_result = tokio::select! {
-            biased;
-            _ = incoming_tx.closed() => {
-                return Err("Connection cancelled during TCP connect".into());
+            if incoming_tx.is_closed() {
+                return Err("Connection cancelled before TCP connect".into());
             }
-            _ = wait_for_disconnect(&mut outgoing_rx, &mut pending_commands) => {
-                return Err("Connection cancelled during TCP connect".into());
+            let connect_result = tokio::select! {
+                biased;
+                _ = incoming_tx.closed() => {
+                    return Err("Connection cancelled during TCP connect".into());
+                }
+                _ = wait_for_disconnect(&mut outgoing_rx, &mut pending_commands) => {
+                    return Err("Connection cancelled during TCP connect".into());
+                }
+                result = connect_tcp(
+                    self.config.host.as_str(),
+                    self.config.port,
+                    self.connect_timeout,
+                ) => result,
+            };
+            let stream = match connect_result {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("Failed to connect to {}: {}", addr, e);
+                    tracing::error!("{}", msg);
+                    return Err(msg.into());
+                }
+            };
+
+            // Enable TCP_NODELAY for lower latency (disable Nagle's algorithm)
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::warn!("Failed to set TCP_NODELAY: {}", e);
             }
-            result = connect_tcp(
-                self.config.host.as_str(),
-                self.config.port,
-                self.connect_timeout,
-            ) => result,
-        };
-        let stream = match connect_result {
-            Ok(s) => s,
-            Err(e) => {
-                let msg = format!("Failed to connect to {}: {}", addr, e);
-                tracing::error!("{}", msg);
-                return Err(msg.into());
-            }
-        };
 
-        // Enable TCP_NODELAY for lower latency (disable Nagle's algorithm)
-        if let Err(e) = stream.set_nodelay(true) {
-            tracing::warn!("Failed to set TCP_NODELAY: {}", e);
-        }
-
-        tracing::info!("TCP connected to {}", addr);
-        let _ = incoming_tx.try_send(IrcMessage {
-            tags: None,
-            prefix: None,
-            command: IrcCommand::Notice("*".to_string(), "TCP connection established".to_string()),
-            raw: String::new(),
-        });
-
-        if self.config.use_tls {
+            tracing::info!("TCP connected to {}", addr);
             let _ = incoming_tx.try_send(IrcMessage {
                 tags: None,
                 prefix: None,
                 command: IrcCommand::Notice(
                     "*".to_string(),
-                    "Starting TLS handshake...".to_string(),
+                    "TCP connection established".to_string(),
                 ),
                 raw: String::new(),
             });
-            self.handle_tls_connection(stream, incoming_tx, outgoing_rx, pending_commands)
-                .await
-        } else {
-            self.handle_plain_connection(stream, incoming_tx, outgoing_rx, pending_commands)
-                .await
+
+            if self.config.use_tls {
+                let _ = incoming_tx.try_send(IrcMessage {
+                    tags: None,
+                    prefix: None,
+                    command: IrcCommand::Notice(
+                        "*".to_string(),
+                        "Starting TLS handshake...".to_string(),
+                    ),
+                    raw: String::new(),
+                });
+                return self
+                    .handle_tls_connection(stream, incoming_tx, outgoing_rx, pending_commands)
+                    .await;
+            }
+            let mut receiver = Some(outgoing_rx);
+            let result = self
+                .handle_plain_connection(
+                    stream,
+                    incoming_tx.clone(),
+                    &mut receiver,
+                    &mut pending_commands,
+                )
+                .await;
+            let Some(port) = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<StsUpgradeRequired>())
+                .map(|upgrade| upgrade.port)
+            else {
+                return result;
+            };
+            // Registration stopped at CAP LS, before taking the receiver.
+            outgoing_rx = receiver
+                .take()
+                .ok_or("Connection closed before the STS upgrade")?;
+            let _ = incoming_tx.try_send(IrcMessage {
+                tags: None,
+                prefix: None,
+                command: IrcCommand::Notice(
+                    "*".to_string(),
+                    format!("Server requested STS; reconnecting securely on port {port}"),
+                ),
+                raw: String::new(),
+            });
+            self.config.use_tls = true;
+            self.config.accept_invalid_certs = false;
+            self.config.port = port;
         }
     }
 
@@ -1741,28 +1797,36 @@ impl IrcClient {
             raw: String::new(),
         });
 
-        self.run_connection(tls_stream, incoming_tx, outgoing_rx, pending_commands)
-            .await
+        self.run_connection(
+            tls_stream,
+            incoming_tx,
+            &mut Some(outgoing_rx),
+            &mut pending_commands,
+        )
+        .await
     }
 
     async fn handle_plain_connection(
         &mut self,
         stream: TcpStream,
         incoming_tx: mpsc::Sender<IrcMessage>,
-        outgoing_rx: mpsc::UnboundedReceiver<IrcCommand>,
-        pending_commands: VecDeque<IrcCommand>,
+        outgoing_rx: &mut Option<mpsc::UnboundedReceiver<IrcCommand>>,
+        pending_commands: &mut VecDeque<IrcCommand>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.run_connection(stream, incoming_tx, outgoing_rx, pending_commands)
             .await
     }
 
-    /// Common connection handler for both TLS and plain connections
+    /// Common connection handler for both TLS and plain connections. The
+    /// command receiver and queue are only taken once registration succeeds,
+    /// so a caller can retry after a registration that stopped for an STS
+    /// upgrade (#403).
     async fn run_connection<S>(
         &mut self,
         stream: S,
         incoming_tx: mpsc::Sender<IrcMessage>,
-        mut outgoing_rx: mpsc::UnboundedReceiver<IrcCommand>,
-        mut pending_commands: VecDeque<IrcCommand>,
+        outgoing_slot: &mut Option<mpsc::UnboundedReceiver<IrcCommand>>,
+        pending_slot: &mut VecDeque<IrcCommand>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1780,12 +1844,15 @@ impl IrcClient {
         // into the forwarder first; the read loops write it through after
         // send_registration's own NICK, so the retry is not clobbered
         // (#175).
+        let Some(registration_rx) = outgoing_slot.as_mut() else {
+            return Err("Connection cancelled before registration".into());
+        };
         let (nick_tx, mut nick_rx) = mpsc::unbounded_channel::<String>();
         let mut index = 0;
-        while index < pending_commands.len() {
-            if let IrcCommand::Nick(nick) = &pending_commands[index] {
+        while index < pending_slot.len() {
+            if let IrcCommand::Nick(nick) = &pending_slot[index] {
                 let nick = nick.clone();
-                pending_commands.remove(index);
+                pending_slot.remove(index);
                 let _ = nick_tx.send(nick);
             } else {
                 index += 1;
@@ -1794,8 +1861,8 @@ impl IrcClient {
         let registration_result = tokio::select! {
             biased;
             _ = wait_for_registration_events(
-                &mut outgoing_rx,
-                &mut pending_commands,
+                registration_rx,
+                pending_slot,
                 &nick_tx,
             ) => {
                 return Err("Connection cancelled during registration".into());
@@ -1813,6 +1880,10 @@ impl IrcClient {
         // window is sub-millisecond and the post-001 writer handles
         // everything still in outgoing_rx (#169 residual race, accepted).
         registration_result?;
+        let Some(mut outgoing_rx) = outgoing_slot.take() else {
+            return Err("Connection cancelled during registration".into());
+        };
+        let mut pending_commands = std::mem::take(pending_slot);
 
         // Create channel for sending
         let (send_tx, mut send_rx) = mpsc::channel::<String>(100);
@@ -2172,6 +2243,15 @@ impl IrcClient {
             && let Some((port, duration)) = sts_policy_target(sts, config.port)
         {
             update_sts_policy(&config.host, port, duration);
+        }
+        // Over plaintext the policy only names the secure port. Stop before
+        // CAP REQ and SASL so no credentials cross this connection; the
+        // caller reconnects over TLS (#403).
+        if !config.use_tls
+            && let Some(Some(sts)) = available_tokens.get("sts")
+            && let (Some(port), _) = parse_sts_value(sts)
+        {
+            return Err(Box::new(StsUpgradeRequired { port }));
         }
 
         // Step 3: Build list of capabilities to request
@@ -4131,6 +4211,86 @@ mod tests {
                 .expect("lowercase CAP ls stalled negotiation")
                 .unwrap();
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn plaintext_sts_in_cap_ls_reconnects_over_tls_before_any_credentials() {
+        test_runtime().block_on(async {
+            // The TLS side only has to see the client's ClientHello.
+            let secure = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let secure_port = secure.local_addr().unwrap().port();
+            let hello = tokio::spawn(async move {
+                let (mut stream, _) = secure.accept().await.unwrap();
+                let mut first = [0u8; 1];
+                tokio::io::AsyncReadExt::read_exact(&mut stream, &mut first)
+                    .await
+                    .unwrap();
+                first[0]
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let plaintext = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut lines = Vec::new();
+                for _ in 0..3 {
+                    lines.push(read_wire_line(&mut reader).await);
+                }
+                write_half
+                    .write_all(
+                        format!(":srv CAP * LS :sasl=PLAIN sts=port={secure_port}\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                // Everything else the client says before it hangs up.
+                while let Ok(line) =
+                    timeout(Duration::from_secs(2), read_wire_line(&mut reader)).await
+                {
+                    if line.is_empty() {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                lines
+            });
+            let (msg_tx, mut msg_rx) = mpsc::channel(100);
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let mut client = IrcClient::new(ServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                nick: "tester".into(),
+                sasl_username: Some("user".into()),
+                sasl_password: Some("hunter2".into()),
+                sasl_mechanism: SaslMechanism::Plain,
+                ..Default::default()
+            });
+            let result = timeout(Duration::from_secs(10), client.connect(msg_tx, cmd_rx))
+                .await
+                .expect("STS upgrade stalled");
+
+            let first_byte = timeout(Duration::from_secs(5), hello)
+                .await
+                .expect("the client never connected to the STS port (#403)")
+                .unwrap();
+            assert_eq!(first_byte, 0x16, "a TLS handshake on the STS port");
+            let lines = plaintext.await.unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.starts_with("CAP REQ") && !line.starts_with("AUTHENTICATE")),
+                "the plaintext connection went on after STS (#403): {lines:?}"
+            );
+            // The test listener is not a TLS server, so the secure attempt fails.
+            assert!(result.unwrap_err().to_string().contains("TLS handshake"));
+            assert!(
+                std::iter::from_fn(|| msg_rx.try_recv().ok()).any(|msg| matches!(
+                    msg.command,
+                    IrcCommand::Notice(_, ref text) if text.contains("reconnecting securely")
+                ))
+            );
         });
     }
 
