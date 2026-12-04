@@ -749,6 +749,8 @@ pub struct Session {
     pub lag_ms: Option<u32>,
     pub ping_sent_time: Option<std::time::Instant>,
     pub last_lag_check: std::time::Instant,
+    /// Numbers each lag probe, so only the reply to the current one counts.
+    lag_ping_serial: u64,
 
     // Color picker state
     pub show_color_picker: bool,
@@ -975,6 +977,7 @@ impl Session {
             lag_ms: None,
             ping_sent_time: None,
             last_lag_check: std::time::Instant::now(),
+            lag_ping_serial: 0,
 
             // Color picker
             show_color_picker: false,
@@ -1281,9 +1284,28 @@ impl Session {
         // Lag meter - send PING every 30 seconds when connected
         if self.is_connected() && self.last_lag_check.elapsed().as_secs() >= 30 {
             self.last_lag_check = std::time::Instant::now();
-            self.ping_sent_time = Some(std::time::Instant::now());
-            self.send_command(IrcCommand::Ping("LAG".to_string()));
+            self.send_lag_ping();
         }
+    }
+
+    fn lag_token(&self) -> String {
+        format!("LAG{}", self.lag_ping_serial)
+    }
+
+    /// Probe the lag with a freshly numbered PING, unless the last probe is
+    /// still unanswered: a new one would restart the clock and hide the very
+    /// lag being measured. Meanwhile the meter shows the outstanding probe's
+    /// age as a lower bound (#407).
+    fn send_lag_ping(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(sent) = self.ping_sent_time {
+            let waited = u32::try_from(now.duration_since(sent).as_millis()).unwrap_or(u32::MAX);
+            self.lag_ms = Some(self.lag_ms.map_or(waited, |lag| lag.max(waited)));
+            return;
+        }
+        self.lag_ping_serial = self.lag_ping_serial.wrapping_add(1);
+        self.ping_sent_time = Some(now);
+        self.send_command(IrcCommand::Ping(self.lag_token()));
     }
 
     /// Desktop notification for an incoming chat message: PMs always notify
@@ -3844,13 +3866,44 @@ mod connection_lifecycle_tests {
         assert!(app.auto_away_triggered);
         assert!(app.away_status.is_some());
         assert!(matches!(rx.try_recv(), Ok(IrcCommand::Away(Some(_)))));
-        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token == "LAG"));
+        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token.starts_with("LAG")));
         assert!(app.pending_auto_perform.is_none());
         assert!(
             app.server_messages
                 .iter()
                 .any(|message| message.content.contains("identified"))
         );
+    }
+
+    #[test]
+    fn the_lag_meter_counts_only_its_own_reply_and_never_restarts_its_clock() {
+        let mut app = lifecycle_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.test_set_sender(tx);
+        app.test_set_connected(true);
+        app.last_lag_check = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        app.run_timed_tasks();
+        let Ok(IrcCommand::Ping(token)) = rx.try_recv() else {
+            panic!("no lag probe was sent");
+        };
+
+        // Thirty more seconds without a reply: no second probe restarts the
+        // clock, and the meter shows at least how long it has waited (#407).
+        app.ping_sent_time = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
+        app.last_lag_check = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        app.run_timed_tasks();
+        assert!(
+            rx.try_recv().is_err(),
+            "a second probe was sent while one was outstanding"
+        );
+        assert!(app.lag_ms.is_some_and(|lag| lag >= 40_000));
+
+        // A PONG for something else does not answer the probe.
+        app.handle_incoming_message(IrcMessage::parse(":srv PONG srv :keepalive").unwrap());
+        assert!(app.ping_sent_time.is_some());
+        app.handle_incoming_message(IrcMessage::parse(&format!(":srv PONG srv :{token}")).unwrap());
+        assert!(app.ping_sent_time.is_none());
+        assert!(app.lag_ms.is_some_and(|lag| lag >= 40_000));
     }
 
     #[test]
@@ -6008,11 +6061,13 @@ impl Session {
                 // Handled automatically in client
             }
 
-            IrcCommand::Pong(_) => {
-                // Calculate lag from our ping
-                if let Some(sent_time) = self.ping_sent_time.take() {
+            IrcCommand::Pong(token) => {
+                // Only the reply to the current lag probe measures lag (#407).
+                if *token == self.lag_token()
+                    && let Some(sent_time) = self.ping_sent_time.take()
+                {
                     let elapsed = sent_time.elapsed();
-                    self.lag_ms = Some(elapsed.as_millis() as u32);
+                    self.lag_ms = Some(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX));
                 }
             }
 
@@ -6736,8 +6791,8 @@ impl Session {
 
                 // Initial lag check
                 self.begin_bouncer_playback();
-                self.ping_sent_time = Some(std::time::Instant::now());
-                self.send_command(IrcCommand::Ping("LAG".to_string()));
+                self.ping_sent_time = None;
+                self.send_lag_ping();
             }
 
             RPL_ISUPPORT => {
@@ -10785,7 +10840,7 @@ pub(crate) mod tests {
         app.test_set_sender(tx);
         app.handle_numeric(RPL_WELCOME, &["me".into(), "welcome".into()]);
         assert!(matches!(rx.try_recv(), Ok(IrcCommand::Mode(_, Some(mode), _)) if mode == "+i"));
-        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token == "LAG"));
+        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token.starts_with("LAG")));
         assert!(
             rx.try_recv().is_err(),
             "automatic joins wait for service authentication"
@@ -14386,7 +14441,7 @@ pub(crate) mod tests {
             rx.try_recv().unwrap(),
             IrcCommand::ChathistoryAfter("alice".into(), "msgid=query-last".into(), 100)
         );
-        assert_eq!(rx.try_recv().unwrap(), IrcCommand::Ping("LAG".into()));
+        assert_eq!(rx.try_recv().unwrap(), IrcCommand::Ping("LAG1".into()));
     }
 
     #[test]
