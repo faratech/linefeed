@@ -787,9 +787,7 @@ impl Session {
                 if let (Some(id), Some(position)) = (self.current_conversation, read_position)
                     && let Some(channel) = self.conversations.channel_mut(id)
                 {
-                    channel.unread = channel
-                        .unread
-                        .min(channel.messages.len().saturating_sub(position + 1));
+                    channel.unread = channel.unread.min(channel.unread_rows_after(position));
                 }
                 self.mark_visible_reference_read(&reference);
             }

@@ -793,11 +793,14 @@ impl Session {
             let key = self.conversation_key(&target);
             ui.collapsing(format!("Notifications for {target}"),|ui| {
                 use super::attention::{AlertLevel,AlertSound};
-                let rule=self.attention.rule_mut(key);
+                // A copy is drawn and only a change is saved: opening this
+                // panel must not store a default rule (#422).
+                self.attention.edit_rule(key,|rule|{
                 egui::ComboBox::from_id_salt("conversation_alert_level").selected_text(format!("{:?}",rule.level)).show_ui(ui,|ui|{for (value,label) in [(AlertLevel::Inherit,"Use global defaults"),(AlertLevel::Muted,"Muted"),(AlertLevel::Mentions,"Mentions only"),(AlertLevel::All,"All messages")]{ui.selectable_value(&mut rule.level,value,label);}});
                 egui::ComboBox::from_id_salt("conversation_alert_sound").selected_text(format!("Sound: {:?}",rule.sound)).show_ui(ui,|ui|{for(value,label)in[(AlertSound::Inherit,"Inherit sound"),(AlertSound::Off,"Sound off"),(AlertSound::Default,"Default sound")]{ui.selectable_value(&mut rule.sound,value,label);}});
                 let mut custom=rule.highlight_terms.is_some();if ui.checkbox(&mut custom,"Override extra highlight words").changed(){rule.highlight_terms=if custom{Some(Vec::new())}else{None};}
                 if let Some(terms)=&mut rule.highlight_terms{let mut text=terms.join(", ");if ui.text_edit_singleline(&mut text).changed(){*terms=text.split(',').map(str::trim).filter(|term|!term.is_empty()).map(str::to_owned).collect();}}
+                });
                 ui.label(egui::RichText::new("Muted conversations still keep unread counts and Activity entries.").small()).on_hover_text("Your nickname is always a mention. The global notification switch controls all desktop notifications and sounds.");
             });
         }

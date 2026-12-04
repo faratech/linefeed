@@ -287,19 +287,24 @@ impl Session {
             }
 
             "TOPIC" => {
-                // current_channel is a nick in a query tab: TOPIC <nick> is
-                // a server error, so only a channel tab qualifies (#314).
-                if let Some(channel) = &self.current_target().map(str::to_string)
-                    && self.is_channel_name(channel)
-                {
-                    if args.is_empty() {
-                        self.send_command(IrcCommand::Topic(channel.clone(), None));
-                    } else {
-                        self.send_command(IrcCommand::Topic(
-                            channel.clone(),
-                            Some(args.to_string()),
-                        ));
-                    }
+                // `/topic #chan [text]` names its channel, as in mIRC (#411).
+                // Otherwise the current tab is the target, and only a channel
+                // tab qualifies: in a query tab current_channel is a nick, and
+                // TOPIC <nick> is a server error (#314).
+                let (first, rest) = split_word(args);
+                let (channel, text) = if self.is_channel_name(first) {
+                    (Some(first.to_string()), rest)
+                } else {
+                    (
+                        self.current_target()
+                            .filter(|target| self.is_channel_name(target))
+                            .map(str::to_string),
+                        args,
+                    )
+                };
+                if let Some(channel) = channel {
+                    let text = (!text.is_empty()).then(|| text.to_string());
+                    self.send_command(IrcCommand::Topic(channel, text));
                 } else {
                     self.add_message_to_current(ChatMessage::system(
                         "/topic works in a channel tab",
@@ -1525,10 +1530,12 @@ impl Session {
             }
 
             "CYCLE" | "REJOIN" | "HOP" => {
+                // Only the first word names the channel: the rest of
+                // `/cycle #chan reason` must not become a channel key (#408).
                 let channel = if args.is_empty() {
                     self.current_target().map(str::to_string)
                 } else {
-                    Some(args.to_string())
+                    Some(split_word(args).0.to_string())
                 };
                 if let Some(ch) = channel
                     && self.is_channel_name(&ch)
@@ -2576,7 +2583,7 @@ impl Session {
             (
                 "=== Channel Commands ===",
                 vec![
-                    "/topic [text]       - View or set topic",
+                    "/topic [#ch] [text] - View or set topic",
                     "/names [#channel]   - List users in channel",
                     "/list [pattern]     - List channels",
                     "/cycle              - Part and rejoin (alias: /hop, /rejoin)",
@@ -2807,7 +2814,8 @@ fn is_auth_service_target(raw_target: &str) -> bool {
             .unwrap_or(raw_target)
             .to_ascii_lowercase()
             .as_str(),
-        "nickserv" | "ns" | "authserv" | "as" | "chanserv" | "cs" | "q" | "x"
+        // OperServ takes oper passwords (Anope os_login: LOGIN <password>).
+        "nickserv" | "ns" | "authserv" | "as" | "chanserv" | "cs" | "operserv" | "os" | "q" | "x"
     )
 }
 
@@ -2893,6 +2901,10 @@ pub(super) fn command_line_contains_credentials(line: &str) -> bool {
     match command.as_str() {
         "PASS" | "AUTH" | "LOGIN" | "AUTHENTICATE" | "OPER" | "REGISTER" | "VERIFY" | "WEBPUSH"
         | "AUTHTOKEN" | "BOUNCER" => true,
+        // Oper commands that carry a password: UnrealIRCd `VHOST <login>
+        // <password>`, `MKPASSWD <type> <password>`, and `DIE`/`RESTART`
+        // where the server requires the die/restart password (#399).
+        "VHOST" | "MKPASSWD" | "DIE" | "RESTART" => true,
         // Bare service commands (/identify pw, /ghost nick pw, ...) fall
         // through to the catch-all arm and reach the wire as-is (#226).
         "IDENTIFY" | "ID" | "SIDENTIFY" | "GHOST" | "RECOVER" | "RELEASE" | "REGAIN" | "GROUP"
@@ -2908,6 +2920,7 @@ pub(super) fn command_line_contains_credentials(line: &str) -> bool {
         "NS" | "NICKSERV" => service_message_contains_credentials("NickServ", args),
         "CS" | "CHANSERV" => service_message_contains_credentials("ChanServ", args),
         "AS" | "AUTHSERV" => service_message_contains_credentials("AuthServ", args),
+        "OS" | "OPERSERV" => service_message_contains_credentials("OperServ", args),
         "MSG" | "PRIVMSG" | "QUERY" | "Q" | "NOTICE" | "N" | "DESCRIBE" | "SQUERY" => {
             // First word is the target, rest is the text (DESCRIBE sends it
             // as a CTCP ACTION; SQUERY addresses a service by name).
@@ -3375,6 +3388,85 @@ mod tests {
             app.conversations["#Room"].key.as_deref(),
             Some("secret-key")
         );
+    }
+
+    #[test]
+    fn topic_targets_a_named_channel_or_the_current_channel_tab() {
+        let (mut app, mut rx) = connected_command_app();
+        let mut channel = Channel::new();
+        channel.joined = true;
+        app.conversations.insert("#bar".into(), channel);
+        test_select_target(&mut app, "#bar");
+
+        app.process_command("/topic #other New topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#other".into(), Some("New topic".into())),
+            "the named channel is the target, not the current tab (#411)"
+        );
+        app.process_command("/topic #other");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#other".into(), None)
+        );
+        app.process_command("/topic New topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#bar".into(), Some("New topic".into()))
+        );
+        app.process_command("/topic");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Topic("#bar".into(), None)
+        );
+    }
+
+    #[test]
+    fn cycle_with_a_reason_parts_and_rejoins_only_the_named_channel() {
+        let (mut app, mut rx) = connected_command_app();
+        let mut channel = Channel::new();
+        channel.joined = true;
+        channel.key = Some("secret-key".into());
+        app.conversations.insert("#Room".into(), channel);
+
+        app.process_command("/cycle #Room see you");
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Part("#Room".into(), Some("Cycling".into()))
+        );
+        assert_eq!(
+            next_command(&mut rx),
+            IrcCommand::Join("#Room".into(), Some("secret-key".into()), None, None),
+            "the reason must not be sent as the channel key (#408)"
+        );
+    }
+
+    #[test]
+    fn cycle_answered_in_another_case_keeps_one_conversation() {
+        let (mut app, mut rx) = connected_command_app();
+        app.set_session_nick("me".into(), true);
+        let mut channel = Channel::new();
+        channel.joined = true;
+        app.conversations.insert("#Room".into(), channel);
+        test_select_target(&mut app, "#Room");
+        let original = app.current_conversation.unwrap();
+
+        app.process_command("/cycle");
+        while rx.try_recv().is_ok() {}
+        // The server spells the channel its own way in the echoes.
+        app.handle_incoming_message(
+            crate::irc::IrcMessage::parse(":me!u@h PART #room :Cycling").unwrap(),
+        );
+        app.handle_incoming_message(crate::irc::IrcMessage::parse(":me!u@h JOIN #room").unwrap());
+
+        assert_eq!(
+            app.conversations.len(),
+            1,
+            "a duplicate tab was created (#409)"
+        );
+        assert_eq!(app.id_for_target("#room"), Some(original));
+        assert_eq!(app.current_conversation, Some(original));
+        assert!(app.conversations["#Room"].joined);
     }
 
     #[test]
@@ -4919,12 +5011,23 @@ mod tests {
             "/raw   @label=1   PRIVMSG   NS   :id hunter2",
             "/quote @label=1 PASS hunter2",
             "/perform /quote @label=1 PRIVMSG NickServ :identify hunter2",
+            // OperServ and oper password commands (#399).
+            "/os login hunter2",
+            "/operserv LOGIN hunter2",
+            "/msg OperServ LOGIN hunter2",
+            "/msg OperServ@services.example login hunter2",
+            "/vhost mylogin hunter2",
+            "/mkpasswd sha256 hunter2",
+            "/die hunter2",
+            "/restart hunter2",
         ] {
             assert!(command_line_contains_credentials(line), "{line}");
         }
         for line in [
             "/squery HostServ :help",
             "/squery NickServ :info alice",
+            "/os stats",
+            "/msg OperServ help",
             "/quote @label=1 PRIVMSG #chan :hello",
             "/quote @label=1 WHOIS alice",
             "/quote @label=1",
@@ -4941,11 +5044,26 @@ mod tests {
             "/ghost oldnick hunter12",
             "/squery NickServ :identify hunter12",
             "/quote @label=1 PRIVMSG NickServ :identify hunter12",
+            "/os login hunter12",
+            "/msg OperServ LOGIN hunter12",
         ] {
             app.input_text = input.into();
             app.process_input();
         }
         assert!(app.command_history.is_empty(), "{:?}", app.command_history);
+        let operserv = app.conversations.get("OperServ");
+        assert!(
+            operserv.is_none_or(|channel| channel
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("hunter12"))),
+            "the OperServ password was echoed (#399)"
+        );
+        assert!(
+            app.server_messages
+                .iter()
+                .all(|message| !message.content.contains("hunter12"))
+        );
 
         // Positive control: history does record an ordinary command, so the
         // emptiness above cannot be a vacuous pass.

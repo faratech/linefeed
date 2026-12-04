@@ -261,7 +261,9 @@ impl IrcMessage {
         }
         match cmd {
             "PING" => IrcCommand::Ping(params.first().cloned().unwrap_or_default()),
-            "PONG" => IrcCommand::Pong(params.first().cloned().unwrap_or_default()),
+            // `:server PONG server :token`: the echoed token is the last
+            // parameter, which is what a PING's sender matches on (#407).
+            "PONG" => IrcCommand::Pong(params.last().cloned().unwrap_or_default()),
             "PRIVMSG" => IrcCommand::Privmsg(
                 params.first().cloned().unwrap_or_default(),
                 params.get(1).cloned().unwrap_or_default(),

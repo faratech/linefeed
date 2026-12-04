@@ -24,11 +24,55 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path.with_file_name(name))
 }
 
+/// A temporary sibling untouched this long belongs to a writer that died
+/// between creating it and renaming it: no live write takes an hour.
+const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Remove the leftovers of interrupted atomic writes from `dir`: files named
+/// `<head>.<32 hex digits>.tmp` whose `<head>.` starts with `prefix`, last
+/// modified at least an hour ago. They hold whatever the file they were
+/// replacing held, credentials included, and nothing else ever removes them.
+pub(crate) fn remove_stale_temporaries(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((head, nonce)) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if nonce.len() != 32
+            || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !format!("{head}.").starts_with(prefix)
+        {
+            continue;
+        }
+        // DirEntry metadata does not follow links: only plain files go.
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMPORARY_AGE);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Each writer owns a different sibling file. In particular, a concurrent
 /// writer cannot retain a writable handle to the inode we just published.
 pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = parent_dir(path);
     fs::create_dir_all(parent)?;
+    if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+        remove_stale_temporaries(parent, &format!(".{filename}."));
+    }
     let temporary = temporary_path(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -135,6 +179,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_write_removes_stale_temporaries_left_by_interrupted_writes() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("settings.json");
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let make = |name: &str, age: Duration| {
+            let file = fixture.0.join(name);
+            fs::write(&file, b"{\"sasl_password\":\"hunter2\"}").unwrap();
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            file
+        };
+        let stale = make(
+            &format!(".settings.json.{nonce}.tmp"),
+            Duration::from_secs(2 * 3600),
+        );
+        let fresh = make(
+            &format!(".settings.json.{}.tmp", "f".repeat(32)),
+            Duration::ZERO,
+        );
+        let other = make(
+            &format!(".workspace.json.{nonce}.tmp"),
+            Duration::from_secs(2 * 3600),
+        );
+        let unrelated = make("notes.tmp", Duration::from_secs(2 * 3600));
+
+        write_private_atomic(&path, b"{}").unwrap();
+
+        assert!(
+            !stale.exists(),
+            "an interrupted write's leftover stays (#402)"
+        );
+        assert!(
+            fresh.exists(),
+            "a write in progress elsewhere must be left alone"
+        );
+        assert!(other.exists(), "only this file's leftovers are swept");
+        assert!(unrelated.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
     }
 
     #[test]

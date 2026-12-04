@@ -98,6 +98,27 @@ struct Attempt {
     events: Option<std::sync::mpsc::Receiver<ClientEvent>>,
     worker: WorkerThread,
     attempts: u32,
+    /// When the server welcomed this attempt.
+    registered_at: Option<Instant>,
+}
+
+/// How long a connection must stay registered before its loss starts the
+/// reconnect backoff over. A server that welcomes and then drops the client
+/// (an AKILL on connect, a flood kill) must not be retried at the base
+/// delay forever (#405).
+const STABLE_REGISTRATION: Duration = Duration::from_secs(60);
+
+impl Attempt {
+    fn attempts(&self) -> u32 {
+        if self
+            .registered_at
+            .is_some_and(|at| at.elapsed() >= STABLE_REGISTRATION)
+        {
+            0
+        } else {
+            self.attempts
+        }
+    }
 }
 
 enum AfterClose {
@@ -201,7 +222,7 @@ impl ConnectionLifecycle {
     pub(super) fn attempts(&self) -> u32 {
         match &self.phase {
             ConnectionPhase::Queued(plan) => plan.attempts,
-            ConnectionPhase::Connecting(a) | ConnectionPhase::Registered(a) => a.attempts,
+            ConnectionPhase::Connecting(a) | ConnectionPhase::Registered(a) => a.attempts(),
             ConnectionPhase::RetryWait { attempts, .. } => *attempts,
             ConnectionPhase::Closing(a) => match &a.next {
                 AfterClose::Connect(plan) => plan.attempts,
@@ -288,7 +309,7 @@ impl ConnectionLifecycle {
         let phase = std::mem::replace(&mut self.phase, ConnectionPhase::Idle);
         match phase {
             ConnectionPhase::Connecting(mut a) | ConnectionPhase::Registered(mut a) => {
-                a.attempts = 0;
+                a.registered_at.get_or_insert_with(Instant::now);
                 self.phase = ConnectionPhase::Registered(a);
                 true
             }
@@ -584,6 +605,14 @@ impl Session {
                 return;
             };
             self.capture_rejoin_memberships();
+            if !self.connection.has_owner() {
+                // Nothing is closing, so the plan is queued at once: the
+                // session must own its endpoint identity before the attempt
+                // starts, as every other connect does. Otherwise a later
+                // server switch sees no previous endpoint, skips the reset
+                // and carries this network's channels and keys over (#398).
+                self.activate_session(config.clone());
+            }
             AfterClose::Connect(Box::new(ConnectPlan {
                 config,
                 attempts: 0,
@@ -608,6 +637,12 @@ impl Session {
             self.connection.phase = phase;
             return;
         };
+        debug_assert!(
+            self.active_session.as_ref().is_some_and(
+                |active| active.logical_network_key() == plan.config.logical_network_key()
+            ),
+            "a queued connection must belong to the active session (#398)"
+        );
         let config = plan.config.server.clone();
         if self
             .blocked_networks
@@ -682,6 +717,7 @@ impl Session {
             events: Some(event_rx),
             worker: WorkerThread::Native(worker),
             attempts: plan.attempts,
+            registered_at: None,
         });
     }
 
@@ -707,12 +743,21 @@ impl Session {
             events: None,
             worker: WorkerThread::Simulated,
             attempts: 0,
+            registered_at: registered.then(Instant::now),
         };
         self.connection.phase = if registered {
             ConnectionPhase::Registered(attempt)
         } else {
             ConnectionPhase::Connecting(attempt)
         };
+    }
+    #[cfg(test)]
+    pub(crate) fn test_age_registration(&mut self, by: Duration) {
+        if let ConnectionPhase::Registered(a) = &mut self.connection.phase
+            && let Some(at) = &mut a.registered_at
+        {
+            *at -= by;
+        }
     }
     #[cfg(test)]
     pub(crate) fn test_set_registered(&mut self, tx: mpsc::UnboundedSender<IrcCommand>) {
@@ -1281,6 +1326,83 @@ pub(crate) mod tests {
         );
         assert!(!app.is_connected() && !app.is_connecting());
         assert!(!app.test_has_incoming());
+    }
+
+    #[test]
+    fn a_connection_dropped_right_after_welcome_keeps_backing_off() {
+        let mut app = app_for_port(1);
+        app.auto_reconnect = true;
+        app.max_reconnect_attempts = 5;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_connecting(tx, None);
+        app.test_set_attempts(3);
+        app.handle_incoming_message(IrcMessage::parse(":srv 001 tester :Welcome").unwrap());
+        assert!(app.is_connected());
+
+        // Killed straight after the welcome: the backoff carries on (#405).
+        app.mark_connection_lost();
+        assert_eq!(app.reconnect_attempts(), 3);
+        let short_lived = app.get_reconnect_delay();
+
+        // A connection that stayed up starts the backoff over.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_connecting(tx, None);
+        app.test_set_attempts(3);
+        app.handle_incoming_message(IrcMessage::parse(":srv 001 tester :Welcome").unwrap());
+        app.test_age_registration(STABLE_REGISTRATION);
+        app.mark_connection_lost();
+        assert_eq!(app.reconnect_attempts(), 0);
+        assert!(app.get_reconnect_delay() < short_lived);
+    }
+
+    #[test]
+    fn reconnect_from_a_window_that_never_connected_does_not_leak_into_the_next_server() {
+        let mut app = Session::with_settings(Settings {
+            server_host: "127.0.0.1".to_string(),
+            server_port: "1".to_string(),
+            use_tls: false,
+            nickname: "tester".to_string(),
+            logging_enabled: false,
+            ..Settings::default()
+        });
+        assert!(app.active_server_config().is_none());
+
+        app.process_command("/reconnect");
+        assert_eq!(
+            app.active_server_config().map(|server| server.port),
+            Some(1),
+            "the queued connection must belong to the session (#398)"
+        );
+
+        // Registered on the first network with a keyed channel.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_registered(tx);
+        app.process_command("/join #secret hunter2");
+        app.handle_incoming_message(IrcMessage::parse(":tester!u@h JOIN #secret").unwrap());
+        assert!(app.id_for_target("#secret").is_some());
+
+        // Switch to another network and let the old worker finish.
+        app.apply_unprofiled_endpoint("127.0.0.1", "2", false);
+        assert!(app.switch_session_from_form("Changing servers"));
+        app.test_finish_close();
+        assert_eq!(app.active_server_config().unwrap().port, 2);
+        assert!(
+            app.id_for_target("#secret").is_none(),
+            "the first network's channels must not carry over"
+        );
+
+        // The new network's welcome must not rejoin the old keyed channel.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.test_set_registered(tx);
+        app.handle_incoming_message(IrcMessage::parse(":b.example 001 tester :Welcome").unwrap());
+        while let Ok(command) = rx.try_recv() {
+            for command in crate::gui::flatten_test_commands(command) {
+                assert!(
+                    !command.to_string().contains("#secret"),
+                    "the first network's channel was sent to the second: {command}"
+                );
+            }
+        }
     }
 
     #[test]

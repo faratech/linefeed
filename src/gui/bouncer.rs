@@ -24,6 +24,11 @@ pub(crate) struct BouncerNetwork {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Most attributes one bouncer network keeps.
+const MAX_NETWORK_ATTRIBUTES: usize = 64;
+/// Longest attribute kept, key and value together.
+const MAX_ATTRIBUTE_BYTES: usize = 512;
+
 fn parse_attributes(input: &str) -> BTreeMap<String, Option<String>> {
     input
         .trim_start_matches(':')
@@ -141,6 +146,15 @@ impl Session {
                 let network = self.bouncer_networks.entry(id.clone()).or_default();
                 for (key, value) in parse_attributes(attributes) {
                     if let Some(value) = value {
+                        // soju defines about ten attributes: updates beyond
+                        // these bounds are dropped, so a misbehaving bouncer
+                        // cannot grow memory without limit (#419).
+                        let new_key = !network.attributes.contains_key(&key);
+                        if key.len() + value.len() > MAX_ATTRIBUTE_BYTES
+                            || (new_key && network.attributes.len() >= MAX_NETWORK_ATTRIBUTES)
+                        {
+                            continue;
+                        }
                         network.attributes.insert(key, value);
                     } else {
                         network.attributes.remove(&key);
@@ -349,6 +363,45 @@ mod tests {
         assert_ne!(opened.logical_network_key(), active.logical_network_key());
         // The source session keeps its own settings.
         assert_eq!(active.auto_perform, "/ns identify secret-for-network-one");
+    }
+
+    #[test]
+    fn network_attributes_are_bounded_in_number_and_size() {
+        let mut session = session(BouncerProvider::Soju, "");
+        session.observe_bouncer_message(
+            "BOUNCER",
+            &[
+                "NETWORK".into(),
+                "42".into(),
+                "name=Net;state=connected".into(),
+            ],
+        );
+        for index in 0..200 {
+            session.observe_bouncer_message(
+                "BOUNCER",
+                &["NETWORK".into(), "42".into(), format!("k{index}=v")],
+            );
+        }
+        session.observe_bouncer_message(
+            "BOUNCER",
+            &[
+                "NETWORK".into(),
+                "42".into(),
+                format!("name={}", "x".repeat(4096)),
+            ],
+        );
+        let attributes = &session.bouncer_networks["42"].attributes;
+        assert_eq!(attributes.len(), MAX_NETWORK_ATTRIBUTES, "#419");
+        assert_eq!(attributes["name"], "Net", "an oversized value is dropped");
+        // Known keys still update once the map is full.
+        session.observe_bouncer_message(
+            "BOUNCER",
+            &["NETWORK".into(), "42".into(), "state=disconnected".into()],
+        );
+        assert_eq!(
+            session.bouncer_networks["42"].attributes["state"],
+            "disconnected"
+        );
     }
 
     #[test]

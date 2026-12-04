@@ -416,10 +416,16 @@ impl LogManager {
         }
 
         let destination = self.log_path(network, channel);
+        let legacy = self.legacy_log_path(legacy_network, channel);
         if destination.exists() {
+            // A migration interrupted between linking and unlinking leaves
+            // the legacy name as a second link to the live log, growing with
+            // it ever after: finish it (#418).
+            if legacy.is_file() && same_file::is_same_file(&legacy, &destination).unwrap_or(false) {
+                let _ = fs::remove_file(&legacy);
+            }
             return;
         }
-        let legacy = self.legacy_log_path(legacy_network, channel);
         if !legacy.is_file() {
             return;
         }
@@ -452,7 +458,8 @@ impl LogManager {
             // Link-then-unlink rather than rename: hard_link fails atomically
             // when the destination already exists, so a log file a concurrent
             // instance just created cannot be clobbered by the migration
-            // (single-instance enforcement is Windows-only).
+            // (single-instance enforcement fails open when its lock cannot be
+            // taken).
             match fs::hard_link(&legacy, &destination) {
                 Ok(()) => {
                     let _ = fs::remove_file(&legacy);
@@ -644,10 +651,19 @@ impl LogManager {
 
 /// Sanitize a string for use as a filename
 fn sanitize_filename(name: &str) -> String {
+    sanitize_filename_for(name, cfg!(windows))
+}
+
+/// `windows` also replaces the control characters Windows refuses in file
+/// names (U+0001 to U+001F), which servers accept in channel names: without
+/// that, such a channel's log could never be created there (#416). Other
+/// platforms keep them, so existing logs stay where they are.
+fn sanitize_filename_for(name: &str, windows: bool) -> String {
     let mapped: String = name
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if windows && c < '\u{20}' => '_',
             _ => c,
         })
         .collect();
@@ -794,6 +810,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: Default::default(),
             row_height: Cell::default(),
         })
@@ -820,6 +837,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
                 is_highlight: false,
                 no_log: false,
                 pending_echo: false,
+                counts_unread: false,
                 render_cache: Default::default(),
                 row_height: Cell::default(),
             })
@@ -851,6 +869,7 @@ pub(super) fn parse_log_line(line: &str) -> Option<ChatMessage> {
                 is_highlight: false,
                 no_log: false,
                 pending_echo: false,
+                counts_unread: false,
                 render_cache: Default::default(),
                 row_height: Cell::default(),
             })
@@ -1012,6 +1031,7 @@ mod tests {
             is_highlight: false,
             no_log: false,
             pending_echo: false,
+            counts_unread: false,
             render_cache: Default::default(),
             row_height: Cell::default(),
         }
@@ -1176,6 +1196,18 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_are_replaced_only_where_windows_refuses_them() {
+        // Windows cannot create a file named with U+0001..U+001F (#416).
+        assert_eq!(sanitize_filename_for("#\x02bold\x1f", true), "#_bold_");
+        assert_eq!(sanitize_filename_for("#\x02bold", false), "#\x02bold");
+        // The hash of the raw name still keeps the two channels apart.
+        assert_ne!(
+            encoded_path_component("#\x02bold"),
+            encoded_path_component("#_bold")
+        );
+    }
+
+    #[test]
     fn sanitize_filename_blocks_traversal() {
         assert_eq!(sanitize_filename(".."), "_");
         assert_eq!(sanitize_filename("."), "_");
@@ -1290,6 +1322,47 @@ mod tests {
             .unwrap(),
             "tls://irc.example:6697"
         );
+
+        drop(manager);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_migration_drops_the_second_link_to_the_live_log() {
+        let (manager, dir) = test_manager("legacy-interrupted");
+        let legacy = manager.legacy_log_path("irc.example", "#room");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "09:30 <alice> legacy hello\n").unwrap();
+        // Killed after linking the new name and before unlinking the old one.
+        let destination = manager.log_path("tls://irc.example:6697", "#room");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::hard_link(&legacy, &destination).unwrap();
+
+        let history = manager.load_history_with_legacy(
+            "tls://irc.example:6697",
+            "irc.example",
+            "#room",
+            20,
+            true,
+        );
+
+        assert_eq!(history.len(), 1);
+        assert!(
+            !legacy.exists(),
+            "the legacy name still links the live log (#418)"
+        );
+        assert!(destination.exists());
+
+        // An unrelated file under the legacy name is not touched.
+        fs::write(&legacy, "09:31 <bob> someone else's file\n").unwrap();
+        manager.load_history_with_legacy(
+            "tls://irc.example:6697",
+            "irc.example",
+            "#room",
+            20,
+            true,
+        );
+        assert!(legacy.exists());
 
         drop(manager);
         fs::remove_dir_all(dir).unwrap();

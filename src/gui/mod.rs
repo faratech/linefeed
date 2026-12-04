@@ -749,6 +749,8 @@ pub struct Session {
     pub lag_ms: Option<u32>,
     pub ping_sent_time: Option<std::time::Instant>,
     pub last_lag_check: std::time::Instant,
+    /// Numbers each lag probe, so only the reply to the current one counts.
+    lag_ping_serial: u64,
 
     // Color picker state
     pub show_color_picker: bool,
@@ -975,6 +977,7 @@ impl Session {
             lag_ms: None,
             ping_sent_time: None,
             last_lag_check: std::time::Instant::now(),
+            lag_ping_serial: 0,
 
             // Color picker
             show_color_picker: false,
@@ -1281,15 +1284,40 @@ impl Session {
         // Lag meter - send PING every 30 seconds when connected
         if self.is_connected() && self.last_lag_check.elapsed().as_secs() >= 30 {
             self.last_lag_check = std::time::Instant::now();
-            self.ping_sent_time = Some(std::time::Instant::now());
-            self.send_command(IrcCommand::Ping("LAG".to_string()));
+            self.send_lag_ping();
         }
+    }
+
+    fn lag_token(&self) -> String {
+        format!("LAG{}", self.lag_ping_serial)
+    }
+
+    /// Probe the lag with a freshly numbered PING, unless the last probe is
+    /// still unanswered: a new one would restart the clock and hide the very
+    /// lag being measured. Meanwhile the meter shows the outstanding probe's
+    /// age as a lower bound (#407).
+    fn send_lag_ping(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(sent) = self.ping_sent_time {
+            let waited = u32::try_from(now.duration_since(sent).as_millis()).unwrap_or(u32::MAX);
+            self.lag_ms = Some(self.lag_ms.map_or(waited, |lag| lag.max(waited)));
+            return;
+        }
+        self.lag_ping_serial = self.lag_ping_serial.wrapping_add(1);
+        self.ping_sent_time = Some(now);
+        self.send_command(IrcCommand::Ping(self.lag_token()));
     }
 
     /// Desktop notification for an incoming chat message: PMs always notify
     /// (force=true), highlights only while the window is unfocused. Shared by
     /// live PRIVMSGs and completed multiline batches so both deliver alike
     /// (#289). `preview` is the already-truncated message text.
+    /// A `$`-prefixed message target is a server mask for network-wide
+    /// messages (`$*.example.net`, or `$$*.example.net` on some servers).
+    fn is_server_mask(&self, target: &str) -> bool {
+        target.starts_with('$') && !self.is_channel_name(target)
+    }
+
     fn notify_incoming_message(
         &mut self,
         sender: &str,
@@ -1299,13 +1327,18 @@ impl Session {
         is_highlight: bool,
         message: &ChatMessage,
     ) {
+        // A replay of a message already shown never notifies again. The
+        // lookup follows the casemapping: a query tab `bob` holds what `Bob`
+        // sends (#415).
         if message.msgid.as_ref().is_some_and(|id| {
-            self.conversations.get(target_name).is_some_and(|channel| {
-                channel
-                    .messages
-                    .iter()
-                    .any(|message| message.msgid.as_ref() == Some(id))
-            })
+            self.id_for_target(target_name)
+                .and_then(|conversation| self.conversation_channel(conversation))
+                .is_some_and(|channel| {
+                    channel
+                        .messages
+                        .iter()
+                        .any(|message| message.msgid.as_ref() == Some(id))
+                })
         }) {
             return;
         }
@@ -1512,7 +1545,7 @@ impl Session {
         self.highlight_words_lower = self
             .highlight_words
             .split(',')
-            .map(|s| self.network_support.canonicalize(s.trim()))
+            .map(|s| self.network_support.fold_text(s.trim()))
             .filter(|s| !s.is_empty())
             .collect();
         self.ignore_list_lower = self
@@ -3214,6 +3247,20 @@ impl Session {
         } else {
             Vec::new()
         };
+        // Catch-up arrivals merge in by time, not only at the end: mark the
+        // rows that count so the unread ones can be found wherever they land.
+        let arrivals_unread = !arrivals.is_empty()
+            && !(self.window_focused
+                && self.current_target_is(&batch.target)
+                && self.reading_conversation == self.current_conversation);
+        if arrivals_unread {
+            for row in messages
+                .iter_mut()
+                .filter(|row| !row.is_system && !self.sender_is_self(&row.sender))
+            {
+                row.counts_unread = true;
+            }
+        }
         history.extend(messages.drain(..));
 
         if let Some(channel) = self.conversations.get_mut(&key) {
@@ -3243,11 +3290,7 @@ impl Session {
         }
         self.refresh_reply_previews(&key);
         if !arrivals.is_empty() {
-            if !(self.window_focused
-                && self.current_target_is(&batch.target)
-                && self.reading_conversation == self.current_conversation)
-                && let Some(channel) = self.conversations.get_mut(&key)
-            {
+            if arrivals_unread && let Some(channel) = self.conversations.get_mut(&key) {
                 channel.unread = channel.unread.saturating_add(arrivals.len());
             }
             self.notify_history_arrivals(&batch.target, &arrivals);
@@ -3833,13 +3876,44 @@ mod connection_lifecycle_tests {
         assert!(app.auto_away_triggered);
         assert!(app.away_status.is_some());
         assert!(matches!(rx.try_recv(), Ok(IrcCommand::Away(Some(_)))));
-        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token == "LAG"));
+        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token.starts_with("LAG")));
         assert!(app.pending_auto_perform.is_none());
         assert!(
             app.server_messages
                 .iter()
                 .any(|message| message.content.contains("identified"))
         );
+    }
+
+    #[test]
+    fn the_lag_meter_counts_only_its_own_reply_and_never_restarts_its_clock() {
+        let mut app = lifecycle_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.test_set_sender(tx);
+        app.test_set_connected(true);
+        app.last_lag_check = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        app.run_timed_tasks();
+        let Ok(IrcCommand::Ping(token)) = rx.try_recv() else {
+            panic!("no lag probe was sent");
+        };
+
+        // Thirty more seconds without a reply: no second probe restarts the
+        // clock, and the meter shows at least how long it has waited (#407).
+        app.ping_sent_time = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
+        app.last_lag_check = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        app.run_timed_tasks();
+        assert!(
+            rx.try_recv().is_err(),
+            "a second probe was sent while one was outstanding"
+        );
+        assert!(app.lag_ms.is_some_and(|lag| lag >= 40_000));
+
+        // A PONG for something else does not answer the probe.
+        app.handle_incoming_message(IrcMessage::parse(":srv PONG srv :keepalive").unwrap());
+        assert!(app.ping_sent_time.is_some());
+        app.handle_incoming_message(IrcMessage::parse(&format!(":srv PONG srv :{token}")).unwrap());
+        assert!(app.ping_sent_time.is_none());
+        assert!(app.lag_ms.is_some_and(|lag| lag >= 40_000));
     }
 
     #[test]
@@ -4935,31 +5009,13 @@ impl Session {
         let old_identity_key = self.network_support.canonicalize(old_nick);
         if let Some(mut identity) = self.known_users.remove(&old_identity_key) {
             identity.nick = new_nick.to_string();
+            // The server only lets a user take a free nick, so anything
+            // already recorded under the new name describes its previous
+            // holder: the renamed user's identity replaces it whole. Mixing
+            // the two let /ban build a mask from someone else's user@host
+            // (#413).
             let new_key = self.network_support.canonicalize(new_nick);
-            if let Some(existing) = self.known_users.get(&new_key) {
-                // Do not silently overwrite the destination identity (#194):
-                // keep its populated fields, fill gaps from the renamed user.
-                let mut merged = existing.clone();
-                if merged.username.is_none() {
-                    merged.username = identity.username;
-                }
-                if merged.hostname.is_none() {
-                    merged.hostname = identity.hostname;
-                }
-                if merged.account.is_none() {
-                    merged.account = identity.account;
-                }
-                if merged.realname.is_none() {
-                    merged.realname = identity.realname;
-                }
-                if merged.away.is_none() {
-                    merged.away = identity.away;
-                }
-                merged.online = merged.online || identity.online;
-                self.known_users.insert(new_key, merged);
-            } else {
-                self.known_users.insert(new_key, identity);
-            }
+            self.known_users.insert(new_key, identity);
         }
         if self.monitored_users.remove(&old_identity_key) {
             self.monitored_users
@@ -5187,6 +5243,13 @@ impl Session {
                     return;
                 }
 
+                // A server-wide message addresses a server mask (`$*.net`,
+                // `$$*.net`), not a conversation (#410).
+                if self.is_server_mask(&routed_target) {
+                    self.add_server_message(chat_msg);
+                    return;
+                }
+
                 // Determine target channel/query
                 let is_pm = !self.is_channel_name(&routed_target)
                     && self.identifiers_equal(&routed_target, &self.my_nick);
@@ -5314,7 +5377,11 @@ impl Session {
                     .is_none_or(|prefix| !prefix.contains('!') && !prefix.contains('@'));
                 let is_private = !self.is_channel_name(&routed_target)
                     && self.identifiers_equal(&routed_target, &self.my_nick);
-                if routed_target == "*" || !self.is_connected() || (is_private && from_server) {
+                if routed_target == "*"
+                    || !self.is_connected()
+                    || (is_private && from_server)
+                    || self.is_server_mask(&routed_target)
+                {
                     self.add_server_message(chat_msg);
                 } else {
                     // For private notices (target is our nick), route to sender's window
@@ -5666,7 +5733,15 @@ impl Session {
                                 &self.network_support.canonicalize(channel),
                             );
                         }
-                        self.conversations.insert(channel.clone(), new_channel);
+                        // A cycled tab is refilled under the name it already
+                        // has: the store matches insertions by exact name, so
+                        // the server's spelling (`#room` for `#Room`) would
+                        // add a second conversation (#409).
+                        let name = existing_key
+                            .clone()
+                            .filter(|_| cycled)
+                            .unwrap_or_else(|| channel.clone());
+                        self.conversations.insert(name, new_channel);
                     }
                     if let Some(joined_channel) = self.channel_mut(channel) {
                         joined_channel.joined = true;
@@ -5751,11 +5826,19 @@ impl Session {
                     }
                 }
                 // A prefix without user@host must not erase what is known.
+                // Extended-join always carries the realname: there, no
+                // account is the `*` of a user who is not logged in, which
+                // clears a stale one, rather than nothing known (#413).
+                let account_update = match (account, realname) {
+                    (Some(account), _) => Some(Some(account.clone())),
+                    (None, Some(_)) => Some(None),
+                    (None, None) => None,
+                };
                 self.update_user_identity(
                     &sender,
                     username.map(Some),
                     hostname.map(Some),
-                    account.clone().map(Some),
+                    account_update,
                     realname.clone().map(Some),
                     None,
                     None,
@@ -5988,11 +6071,13 @@ impl Session {
                 // Handled automatically in client
             }
 
-            IrcCommand::Pong(_) => {
-                // Calculate lag from our ping
-                if let Some(sent_time) = self.ping_sent_time.take() {
+            IrcCommand::Pong(token) => {
+                // Only the reply to the current lag probe measures lag (#407).
+                if *token == self.lag_token()
+                    && let Some(sent_time) = self.ping_sent_time.take()
+                {
                     let elapsed = sent_time.elapsed();
-                    self.lag_ms = Some(elapsed.as_millis() as u32);
+                    self.lag_ms = Some(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX));
                 }
             }
 
@@ -6716,8 +6801,8 @@ impl Session {
 
                 // Initial lag check
                 self.begin_bouncer_playback();
-                self.ping_sent_time = Some(std::time::Instant::now());
-                self.send_command(IrcCommand::Ping("LAG".to_string()));
+                self.ping_sent_time = None;
+                self.send_lag_ping();
             }
 
             RPL_ISUPPORT => {
@@ -7776,8 +7861,11 @@ impl Session {
             && self.reading_conversation == self.current_conversation
             && !self.timeline.borrow().restore_pending;
         if let Some(ch) = self.conversations.get_mut(&key) {
-            ch.push_trimmed(msg, self.max_scrollback);
-            if !seen {
+            let mut msg = msg;
+            msg.counts_unread = !seen;
+            // A duplicate the scrollback already holds is dropped, and must
+            // not count either.
+            if ch.push_trimmed(msg, self.max_scrollback) && !seen {
                 ch.unread += 1;
             }
         }
@@ -8923,7 +9011,7 @@ impl Session {
     /// newer message arrived while the newest ones are on screen). Messages
     /// read as they arrive therefore never get one, and a new absence marks
     /// its own messages rather than keeping the old position.
-    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, unread: usize) {
+    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, first_unread: Option<usize>) {
         let Some(newest) = msgs.back() else {
             return;
         };
@@ -8954,12 +9042,12 @@ impl Session {
             }
         }
         if self.timeline.borrow().entry_read_boundary.is_none()
-            && unread > 0
-            && unread < msgs.len()
+            && let Some(first) = first_unread.filter(|first| *first > 0)
+            && let Some(before) = msgs.get(first - 1)
             && let Some(target) = self.current_target_name()
         {
             self.timeline.borrow_mut().entry_read_boundary =
-                Some(self.live_message_reference(target, &msgs[msgs.len() - unread - 1]));
+                Some(self.live_message_reference(target, before));
         }
     }
 
@@ -8995,14 +9083,13 @@ impl Session {
                 total_rows: 0,
             };
         };
-        let unread = self
+        let first_unread = self
             .current_target_name()
             .and_then(|target| self.conversations.get(target))
-            .map_or(0, |channel| channel.unread);
-        self.settle_read_boundary(msgs, unread);
-        let unread_from_start = unread > 0
-            && unread >= msgs.len()
-            && self.timeline.borrow().entry_read_boundary.is_none();
+            .and_then(Channel::first_unread_index);
+        self.settle_read_boundary(msgs, first_unread);
+        let unread_from_start =
+            first_unread == Some(0) && self.timeline.borrow().entry_read_boundary.is_none();
         let my_nick = self.my_nick.clone();
         let stick = self
             .timeline
@@ -9570,7 +9657,7 @@ impl Session {
         // generic "word" tokenizers split (`foo-bar`, `[alice]`, `node.js`,
         // ...). Search for each complete casemapped needle and validate
         // IRC-identifier boundaries instead of token equality.
-        let content_key = self.network_support.canonicalize(content);
+        let content_key = self.network_support.fold_text(content);
 
         if !self.my_nick_lower.is_empty() && ident_contains(&content_key, &self.my_nick_lower) {
             return true;
@@ -10765,7 +10852,7 @@ pub(crate) mod tests {
         app.test_set_sender(tx);
         app.handle_numeric(RPL_WELCOME, &["me".into(), "welcome".into()]);
         assert!(matches!(rx.try_recv(), Ok(IrcCommand::Mode(_, Some(mode), _)) if mode == "+i"));
-        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token == "LAG"));
+        assert!(matches!(rx.try_recv(), Ok(IrcCommand::Ping(token)) if token.starts_with("LAG")));
         assert!(
             rx.try_recv().is_err(),
             "automatic joins wait for service authentication"
@@ -12580,6 +12667,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn utf8mapping_mentions_match_a_non_ascii_nick_inside_a_sentence() {
+        let support = NetworkSupport {
+            case_mapping: CaseMapping::Utf8Rfc8265,
+            ..NetworkSupport::default()
+        };
+        assert_eq!(support.fold_text("Élodie: hi  there"), "élodie: hi  there");
+        // A word the identifier profile rejects is still lowercased.
+        assert_eq!(support.fold_text("ÉLODIE👋"), "élodie👋");
+
+        let (mut app, _rx) = test_app_connected();
+        app.handle_numeric(
+            RPL_ISUPPORT,
+            &[
+                "Élodie".into(),
+                "UTF8MAPPING=rfc8265".into(),
+                "are supported".into(),
+            ],
+        );
+        app.set_session_nick("Élodie".into(), true);
+        app.highlight_words = "Café au lait".into();
+        app.update_cached_lowercase();
+        assert!(app.check_nick_mention("Élodie: hi"), "#412");
+        assert!(app.check_nick_mention("hey ÉLODIE, look"));
+        assert!(app.check_nick_mention("one CAFÉ AU LAIT please"));
+        assert!(!app.check_nick_mention("Élodies are nice"));
+    }
+
+    #[test]
     fn dynamic_prefix_and_statusmsg_routing_follow_isupport() {
         let mut app = test_app();
         app.handle_numeric(
@@ -12621,6 +12736,110 @@ pub(crate) mod tests {
         );
         assert_eq!(app.strip_status_prefix("@+#room"), "#room");
         assert_eq!(app.strip_status_prefix("+local"), "+local");
+    }
+
+    #[test]
+    fn a_nick_change_replaces_the_previous_holders_identity() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #chan").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":mallory!mal@evil.example JOIN #chan").unwrap(),
+        );
+        // Still remembered from the nick's previous holder.
+        let key = app.network_support.canonicalize("alice");
+        app.known_users.insert(
+            key.clone(),
+            KnownUser {
+                nick: "alice".into(),
+                username: Some("aliceuser".into()),
+                hostname: Some("alice.example".into()),
+                account: Some("alice".into()),
+                realname: Some("Alice".into()),
+                away: None,
+                bot: false,
+                online: false,
+            },
+        );
+
+        app.handle_incoming_message(
+            IrcMessage::parse(":mallory!mal@evil.example NICK alice").unwrap(),
+        );
+
+        let identity = &app.known_users[&key];
+        assert_eq!(identity.username.as_deref(), Some("mal"), "#413");
+        assert_eq!(identity.hostname.as_deref(), Some("evil.example"));
+        assert_eq!(
+            identity.account, None,
+            "the old holder's account is not inherited"
+        );
+        assert!(identity.online);
+    }
+
+    #[test]
+    fn an_extended_join_star_clears_a_stale_account() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #one").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #one bobacct :Bob Real").unwrap(),
+        );
+        let key = app.network_support.canonicalize("bob");
+        assert_eq!(app.known_users[&key].account.as_deref(), Some("bobacct"));
+
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #two").unwrap());
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #two * :Bob Real").unwrap(),
+        );
+        assert_eq!(
+            app.known_users[&key].account, None,
+            "`*` means not logged in (#413)"
+        );
+
+        // A plain JOIN carries no account information and keeps what is known.
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@host JOIN #one bobacct :Bob Real").unwrap(),
+        );
+        app.handle_incoming_message(IrcMessage::parse(":me!u@h JOIN #three").unwrap());
+        app.handle_incoming_message(IrcMessage::parse(":bob!b@host JOIN #three").unwrap());
+        assert_eq!(app.known_users[&key].account.as_deref(), Some("bobacct"));
+    }
+
+    #[test]
+    fn an_unrecognised_top_prefix_keeps_the_users_role() {
+        let mut app = test_app();
+        app.handle_numeric(
+            RPL_ISUPPORT,
+            &[
+                "nick".into(),
+                "PREFIX=(Yqaohv)!~&@%+".into(),
+                "are supported".into(),
+            ],
+        );
+        let mut channel = Channel::new();
+        channel.set_prefix_schema(
+            &app.network_support.prefix_modes,
+            &app.network_support.user_prefixes,
+        );
+        app.conversations.insert("#room".into(), channel);
+        app.handle_numeric(
+            RPL_NAMREPLY,
+            &[
+                "nick".into(),
+                "=".into(),
+                "#room".into(),
+                "!@Alice bob".into(),
+            ],
+        );
+        app.handle_numeric(RPL_ENDOFNAMES, &["nick".into(), "#room".into()]);
+
+        let alice = app.conversations["#room"].get_user("alice").unwrap();
+        assert_eq!(alice.prefix(), "!", "the top prefix still shows");
+        assert_eq!(
+            alice.mode,
+            UserMode::Op,
+            "grouped with the operators (#414)"
+        );
     }
 
     #[test]
@@ -13923,6 +14142,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn network_wide_messages_to_server_masks_go_to_the_server_buffer() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".into(), true);
+
+        app.handle_incoming_message(
+            IrcMessage::parse(
+                ":Global!g@services.example NOTICE $$*.example.net :Maintenance tonight",
+            )
+            .unwrap(),
+        );
+        app.handle_incoming_message(
+            IrcMessage::parse(":oper!o@staff.example PRIVMSG $*.example.net :Hello everyone")
+                .unwrap(),
+        );
+
+        assert!(
+            app.conversations.is_empty(),
+            "no query tab named after a server mask (#410): {:?}",
+            app.conversations.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(app.server_messages.len(), 2);
+        assert!(
+            app.server_messages[0]
+                .content
+                .contains("Maintenance tonight")
+        );
+        assert!(app.server_messages[1].content.contains("Hello everyone"));
+    }
+
+    #[test]
     fn server_prefixed_notice_to_our_nick_goes_to_the_server_buffer() {
         let (mut app, _rx) = test_app_connected();
         app.set_session_nick("me".into(), true);
@@ -14204,7 +14453,7 @@ pub(crate) mod tests {
             rx.try_recv().unwrap(),
             IrcCommand::ChathistoryAfter("alice".into(), "msgid=query-last".into(), 100)
         );
-        assert_eq!(rx.try_recv().unwrap(), IrcCommand::Ping("LAG".into()));
+        assert_eq!(rx.try_recv().unwrap(), IrcCommand::Ping("LAG1".into()));
     }
 
     #[test]
@@ -14857,6 +15106,57 @@ pub(crate) mod tests {
             );
         }
         app.handle_incoming_message(IrcMessage::parse(&format!(":{prefix} BATCH -{id}")).unwrap());
+    }
+
+    #[test]
+    fn a_quit_after_a_mention_keeps_the_badge_and_the_unread_start_on_it() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".to_string(), true);
+        for line in [
+            ":me!u@h JOIN #chan",
+            ":carol!c@h JOIN #chan",
+            ":dave!d@h PRIVMSG #chan :read earlier",
+        ] {
+            app.handle_incoming_message(IrcMessage::parse(line).unwrap());
+        }
+        app.conversations.get_mut("#chan").unwrap().unread = 0;
+
+        app.handle_incoming_message(
+            IrcMessage::parse(":bob!b@h PRIVMSG #chan :me: look at this").unwrap(),
+        );
+        app.handle_incoming_message(IrcMessage::parse(":carol!c@h QUIT :bye").unwrap());
+        app.handle_incoming_message(IrcMessage::parse(":dave!d@h NICK dan").unwrap());
+
+        let channel = &app.conversations["#chan"];
+        assert_eq!(channel.unread, 1);
+        assert_eq!(
+            channel.unread_mentions(),
+            1,
+            "the quit hid the mention (#406)"
+        );
+        let first = channel.first_unread_index().unwrap();
+        assert!(channel.messages[first].content.contains("look at this"));
+        assert!(channel.messages[first - 1].content.contains("read earlier"));
+    }
+
+    #[test]
+    fn a_replayed_private_message_in_another_case_does_not_notify_twice() {
+        let (mut app, _rx) = test_app_connected();
+        app.set_session_nick("me".to_string(), true);
+        app.handle_incoming_message(
+            IrcMessage::parse("@msgid=abc :bob!u@h PRIVMSG me :hello there").unwrap(),
+        );
+        assert_eq!(notified(&app).len(), 1);
+
+        // The same message again, its sender spelled differently.
+        app.handle_incoming_message(
+            IrcMessage::parse("@msgid=abc :Bob!u@h PRIVMSG me :hello there").unwrap(),
+        );
+        assert_eq!(
+            notified(&app).len(),
+            1,
+            "notified twice for one message (#415)"
+        );
     }
 
     #[test]

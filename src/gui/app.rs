@@ -925,14 +925,19 @@ impl App {
             self.sessions[index].blocked_networks = self
                 .sessions
                 .iter()
-                .filter(|session| {
+                .enumerate()
+                .filter(|(other, session)| {
                     session.id != id
                         && (session.is_connected()
-                            || session.is_connecting()
                             || session.has_worker()
-                            || session.has_pending_connect()
-                            || session.awaiting_reconnect())
+                            || session.awaiting_reconnect()
+                            // A later session's connect that has not started
+                            // is checked against this one on its own turn;
+                            // counting it here would refuse the first (#421).
+                            || (*other < index
+                                && (session.is_connecting() || session.has_pending_connect())))
                 })
+                .map(|(_, session)| session)
                 .flat_map(|session| {
                     session
                         .active_session
@@ -5999,6 +6004,38 @@ mod tests {
                 .iter()
                 .any(|m| m.content.contains("Already connected"))
         );
+    }
+
+    #[test]
+    fn the_first_of_two_sessions_queued_for_one_network_in_a_frame_wins() {
+        let mut app = test_app();
+        let second = app.add_session();
+        for index in [0, second] {
+            app.sessions[index].apply_unprofiled_endpoint("127.0.0.1", "1", false);
+            assert!(app.sessions[index].start_session_from_form());
+        }
+
+        app.run_lifecycles(&egui::Context::default());
+
+        assert!(
+            app.sessions[0].has_worker(),
+            "the first session must connect (#421)"
+        );
+        assert!(!app.sessions[second].has_worker());
+        assert!(
+            app.sessions[second]
+                .server_messages
+                .iter()
+                .any(|m| m.content.contains("Already connected"))
+        );
+        assert!(
+            !app.sessions[0]
+                .server_messages
+                .iter()
+                .any(|m| m.content.contains("Already connected"))
+        );
+        app.sessions[0].request_manual_disconnect(None);
+        app.join_workers(std::time::Instant::now() + std::time::Duration::from_secs(5));
     }
 
     #[test]

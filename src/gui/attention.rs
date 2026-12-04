@@ -20,7 +20,7 @@ pub(crate) enum AlertSound {
     Off,
     Default,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ConversationRule {
     pub conversation: ConversationKey,
     pub level: AlertLevel,
@@ -86,13 +86,36 @@ impl AttentionSettings {
         if let Some(i) = self.rules.iter().position(|rule| rule.conversation == key) {
             return &mut self.rules[i];
         }
-        self.rules.push(ConversationRule {
-            conversation: key,
+        self.rules.push(ConversationRule::inherit(key));
+        self.rules.last_mut().expect("just inserted")
+    }
+    /// Let `edit` change a conversation's rule, and store it only if it did:
+    /// drawing the rule's controls must not save a default rule (#422).
+    pub(crate) fn edit_rule(
+        &mut self,
+        key: ConversationKey,
+        edit: impl FnOnce(&mut ConversationRule),
+    ) {
+        let mut rule = self
+            .rule(&key)
+            .cloned()
+            .unwrap_or_else(|| ConversationRule::inherit(key.clone()));
+        let before = rule.clone();
+        edit(&mut rule);
+        if rule != before {
+            *self.rule_mut(key) = rule;
+        }
+    }
+}
+impl ConversationRule {
+    /// Everything inherited from the global settings.
+    fn inherit(conversation: ConversationKey) -> Self {
+        Self {
+            conversation,
             level: AlertLevel::Inherit,
             highlight_terms: None,
             sound: AlertSound::Inherit,
-        });
-        self.rules.last_mut().expect("just inserted")
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -146,14 +169,14 @@ impl Session {
             .rule(&key)
             .and_then(|rule| rule.highlight_terms.as_ref())
         {
-            let content = self.network_support.canonicalize(content);
+            let content = self.network_support.fold_text(content);
             return (!self.my_nick_lower.is_empty()
                 && super::ident_contains(&content, &self.my_nick_lower))
                 || terms.iter().any(|term| {
                     !term.trim().is_empty()
                         && super::ident_contains(
                             &content,
-                            &self.network_support.canonicalize(term.trim()),
+                            &self.network_support.fold_text(term.trim()),
                         )
                 });
         }
@@ -399,6 +422,25 @@ mod tests {
             private,
             mention,
         }
+    }
+    #[test]
+    fn drawing_a_conversation_rule_without_a_change_saves_nothing() {
+        let mut settings = AttentionSettings::default();
+        let key = event("#room", false, false).reference.conversation;
+        // The panel was drawn and nothing was touched.
+        settings.edit_rule(key.clone(), |_| {});
+        assert!(settings.rules.is_empty(), "#422");
+        settings.edit_rule(key.clone(), |rule| rule.level = AlertLevel::Muted);
+        assert_eq!(
+            settings.rule(&key).map(|rule| rule.level),
+            Some(AlertLevel::Muted)
+        );
+        settings.edit_rule(key.clone(), |rule| rule.sound = AlertSound::Off);
+        assert_eq!(settings.rules.len(), 1);
+        assert_eq!(
+            settings.rule(&key).map(|rule| rule.sound),
+            Some(AlertSound::Off)
+        );
     }
     fn app() -> App {
         App::with_settings(

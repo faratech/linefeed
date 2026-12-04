@@ -191,9 +191,9 @@ impl TargetWindow {
         if let Some(saved) = saved {
             window.detached = saved.detached;
             window.minimized = saved.minimized;
-            window.child_rect = saved.child_rect.map(rect_from_array);
-            window.os_pos = saved.os_pos.map(|[x, y]| Pos2::new(x, y));
-            window.os_size = saved.os_size.map(|[w, h]| Vec2::new(w, h));
+            window.child_rect = saved.child_rect.and_then(rect_from_array);
+            window.os_pos = saved.os_pos.and_then(pos_from_array);
+            window.os_size = saved.os_size.and_then(size_from_array);
         }
         window
     }
@@ -254,7 +254,7 @@ impl WindowManager {
             restore_active: layout.active,
             restore_match: None,
             dirty: false,
-            area: layout.area.map(rect_from_array),
+            area: layout.area.and_then(rect_from_array),
             last_present: Vec::new(),
             adopted: Default::default(),
             sidebar: layout.sidebar.sanitized(),
@@ -286,10 +286,10 @@ impl WindowManager {
             if let Some(saved) = source_placement {
                 window.detached = saved.detached;
                 window.minimized = saved.minimized;
-                window.child_rect = saved.child_rect.map(rect_from_array);
+                window.child_rect = saved.child_rect.and_then(rect_from_array);
                 window.pending_place = window.child_rect;
-                window.os_pos = saved.os_pos.map(|p| Pos2::new(p[0], p[1]));
-                window.os_size = saved.os_size.map(|s| Vec2::new(s[0], s[1]));
+                window.os_pos = saved.os_pos.and_then(pos_from_array);
+                window.os_size = saved.os_size.and_then(size_from_array);
             }
             window.persist = new_persist.clone();
             self.saved.remove(old_persist);
@@ -624,8 +624,22 @@ fn rect_to_array(rect: Rect) -> [f32; 4] {
     [rect.min.x, rect.min.y, rect.width(), rect.height()]
 }
 
-fn rect_from_array([x, y, w, h]: [f32; 4]) -> Rect {
-    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+/// Saved geometry, unless it is unusable: layout.json is a file anyone can
+/// edit or damage, and serde reads an out-of-range number as infinity. A
+/// window whose saved place is not finite or has no area is placed afresh
+/// instead (#420).
+fn rect_from_array([x, y, w, h]: [f32; 4]) -> Option<Rect> {
+    let position = pos_from_array([x, y])?;
+    let size = size_from_array([w, h])?;
+    Some(Rect::from_min_size(position, size))
+}
+
+fn pos_from_array([x, y]: [f32; 2]) -> Option<Pos2> {
+    (x.is_finite() && y.is_finite()).then(|| Pos2::new(x, y))
+}
+
+fn size_from_array([w, h]: [f32; 2]) -> Option<Vec2> {
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| Vec2::new(w, h))
 }
 
 /// The edge of the main window the conversation list is docked to.
@@ -823,6 +837,53 @@ mod tests {
         // Measured as a share of each side: a third of the way across a
         // wide window is still nearer the left than the top at mid height.
         assert_eq!(at(500.0, 450.0), SidebarDock::Left);
+    }
+
+    #[test]
+    fn unusable_saved_geometry_is_placed_afresh() {
+        let mut manager = WindowManager::default();
+        manager.sync(&[
+            present(1, "net", None),
+            present(1, "net", Some("#a")),
+            present(1, "net", Some("#b")),
+        ]);
+        manager.windows[0].child_rect = Some(Rect::from_min_size(
+            Pos2::new(10.0, 10.0),
+            Vec2::new(300.0, 200.0),
+        ));
+        manager.windows[1].child_rect = Some(Rect::from_min_size(
+            Pos2::new(10.0, 10.0),
+            Vec2::new(300.0, 200.0),
+        ));
+        manager.windows[2].child_rect = Some(Rect::from_min_size(
+            Pos2::new(10.0, 10.0),
+            Vec2::new(300.0, 200.0),
+        ));
+        // A damaged file: an out-of-range number reads as infinity, and a
+        // size can be zero or negative.
+        let json = serde_json::to_string(&manager.layout())
+            .unwrap()
+            .replacen("300.0", "1e39", 1)
+            .replacen("300.0", "-300.0", 1);
+        let mut restored =
+            WindowManager::from_layout(serde_json::from_str::<LayoutFile>(&json).unwrap());
+        restored.sync(&[
+            present(1, "net", None),
+            present(1, "net", Some("#a")),
+            present(1, "net", Some("#b")),
+        ]);
+        let rects: Vec<_> = restored.windows.iter().map(|w| w.child_rect).collect();
+        assert_eq!(
+            rects.iter().filter(|rect| rect.is_none()).count(),
+            2,
+            "#420: {rects:?}"
+        );
+        assert!(
+            rects
+                .iter()
+                .flatten()
+                .all(|rect| rect.is_finite() && rect.width() > 0.0)
+        );
     }
 
     #[test]
