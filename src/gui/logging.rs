@@ -644,10 +644,19 @@ impl LogManager {
 
 /// Sanitize a string for use as a filename
 fn sanitize_filename(name: &str) -> String {
+    sanitize_filename_for(name, cfg!(windows))
+}
+
+/// `windows` also replaces the control characters Windows refuses in file
+/// names (U+0001 to U+001F), which servers accept in channel names: without
+/// that, such a channel's log could never be created there (#416). Other
+/// platforms keep them, so existing logs stay where they are.
+fn sanitize_filename_for(name: &str, windows: bool) -> String {
     let mapped: String = name
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if windows && c < '\u{20}' => '_',
             _ => c,
         })
         .collect();
@@ -1177,6 +1186,18 @@ mod tests {
                 "epoch {epoch} offset {offset}"
             );
         }
+    }
+
+    #[test]
+    fn control_characters_are_replaced_only_where_windows_refuses_them() {
+        // Windows cannot create a file named with U+0001..U+001F (#416).
+        assert_eq!(sanitize_filename_for("#\x02bold\x1f", true), "#_bold_");
+        assert_eq!(sanitize_filename_for("#\x02bold", false), "#\x02bold");
+        // The hash of the raw name still keeps the two channels apart.
+        assert_ne!(
+            encoded_path_component("#\x02bold"),
+            encoded_path_component("#_bold")
+        );
     }
 
     #[test]
