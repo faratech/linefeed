@@ -584,6 +584,14 @@ impl Session {
                 return;
             };
             self.capture_rejoin_memberships();
+            if !self.connection.has_owner() {
+                // Nothing is closing, so the plan is queued at once: the
+                // session must own its endpoint identity before the attempt
+                // starts, as every other connect does. Otherwise a later
+                // server switch sees no previous endpoint, skips the reset
+                // and carries this network's channels and keys over (#398).
+                self.activate_session(config.clone());
+            }
             AfterClose::Connect(Box::new(ConnectPlan {
                 config,
                 attempts: 0,
@@ -608,6 +616,12 @@ impl Session {
             self.connection.phase = phase;
             return;
         };
+        debug_assert!(
+            self.active_session.as_ref().is_some_and(
+                |active| active.logical_network_key() == plan.config.logical_network_key()
+            ),
+            "a queued connection must belong to the active session (#398)"
+        );
         let config = plan.config.server.clone();
         if self
             .blocked_networks
@@ -1281,6 +1295,56 @@ pub(crate) mod tests {
         );
         assert!(!app.is_connected() && !app.is_connecting());
         assert!(!app.test_has_incoming());
+    }
+
+    #[test]
+    fn reconnect_from_a_window_that_never_connected_does_not_leak_into_the_next_server() {
+        let mut app = Session::with_settings(Settings {
+            server_host: "127.0.0.1".to_string(),
+            server_port: "1".to_string(),
+            use_tls: false,
+            nickname: "tester".to_string(),
+            logging_enabled: false,
+            ..Settings::default()
+        });
+        assert!(app.active_server_config().is_none());
+
+        app.process_command("/reconnect");
+        assert_eq!(
+            app.active_server_config().map(|server| server.port),
+            Some(1),
+            "the queued connection must belong to the session (#398)"
+        );
+
+        // Registered on the first network with a keyed channel.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.test_set_registered(tx);
+        app.process_command("/join #secret hunter2");
+        app.handle_incoming_message(IrcMessage::parse(":tester!u@h JOIN #secret").unwrap());
+        assert!(app.id_for_target("#secret").is_some());
+
+        // Switch to another network and let the old worker finish.
+        app.apply_unprofiled_endpoint("127.0.0.1", "2", false);
+        assert!(app.switch_session_from_form("Changing servers"));
+        app.test_finish_close();
+        assert_eq!(app.active_server_config().unwrap().port, 2);
+        assert!(
+            app.id_for_target("#secret").is_none(),
+            "the first network's channels must not carry over"
+        );
+
+        // The new network's welcome must not rejoin the old keyed channel.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.test_set_registered(tx);
+        app.handle_incoming_message(IrcMessage::parse(":b.example 001 tester :Welcome").unwrap());
+        while let Ok(command) = rx.try_recv() {
+            for command in crate::gui::flatten_test_commands(command) {
+                assert!(
+                    !command.to_string().contains("#secret"),
+                    "the first network's channel was sent to the second: {command}"
+                );
+            }
+        }
     }
 
     #[test]
