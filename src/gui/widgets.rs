@@ -9,6 +9,41 @@ pub(crate) fn strong(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).family(fonts::semibold())
 }
 
+/// Size a badge to its digits and the actual fallback font.
+fn badge_size(galley: &egui::Galley) -> egui::Vec2 {
+    let height = (galley.size().y + 3.0).ceil().max(18.0);
+    egui::vec2((galley.size().x + 10.0).max(height).max(22.0), height)
+}
+
+pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let palette = theme::palette(ui.ctx());
+    ui.add(egui::Button::new(strong(text).color(palette.on_accent)).fill(palette.accent))
+}
+
+/// A quiet caption action with a full pointer target and visible keyboard focus.
+pub(crate) fn window_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let height = theme::metrics(ui.ctx()).list_height(ui, true);
+        let palette = theme::palette(ui.ctx());
+        ui.spacing_mut().interact_size.y = height;
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+        let resting = &mut ui.visuals_mut().widgets.inactive;
+        resting.weak_bg_fill = Color32::TRANSPARENT;
+        resting.bg_stroke = egui::Stroke::NONE;
+        let button = egui::Button::new(egui::RichText::new(text).small().color(palette.muted))
+            .min_size(egui::vec2(height, height));
+        let response = ui.add(button);
+        focus_ring(
+            ui,
+            &response,
+            response.rect,
+            theme::metrics(ui.ctx()).radius as f32,
+        );
+        response
+    })
+    .inner
+}
+
 /// A count in a pill, such as a conversation's unread messages.
 pub(crate) fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
     let palette = theme::palette(ui.ctx());
@@ -18,9 +53,9 @@ pub(crate) fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Respo
         egui::FontId::new(size, fonts::semibold()),
         palette.on_accent,
     );
-    let pill = egui::vec2((galley.size().x + 12.0).max(22.0), 22.0);
+    let pill = badge_size(&galley);
     let (rect, response) = ui.allocate_exact_size(pill, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 11.0, fill);
+    ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
     ui.painter().galley(
         rect.center() - galley.size() / 2.0,
         galley,
@@ -50,27 +85,32 @@ pub(crate) fn badge_button(
             egui::FontId::new(small, fonts::semibold()),
             palette.on_accent,
         );
-        let width = (galley.size().x + 12.0).max(22.0);
+        let width = badge_size(&galley).x;
         (galley, fill, width)
     });
-    let padding = 12.0;
+    let padding = 10.0;
     let width =
         padding * 2.0 + text.size().x + pill.as_ref().map_or(0.0, |(_, _, width)| 8.0 + width);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let radius = theme::metrics(ui.ctx()).radius as f32;
     if response.hovered() {
-        ui.painter().rect_filled(rect, 10.0, palette.raise);
+        ui.painter().rect_filled(rect, radius, palette.raise);
     }
-    focus_ring(ui, &response, rect, 10.0);
+    focus_ring(ui, &response, rect, radius);
     let text_pos = egui::pos2(rect.left() + padding, rect.center().y - text.size().y / 2.0);
     let text_width = text.size().x;
     ui.painter().galley(text_pos, text, palette.text);
     if let Some((galley, fill, pill_width)) = pill {
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(text_pos.x + text_width + 8.0, rect.center().y - 11.0),
-            egui::vec2(pill_width, 22.0),
+        let pill_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                text_pos.x + text_width + 8.0 + pill_width / 2.0,
+                rect.center().y,
+            ),
+            badge_size(&galley),
         );
-        ui.painter().rect_filled(pill_rect, 11.0, fill);
+        ui.painter()
+            .rect_filled(pill_rect, pill_rect.height() / 2.0, fill);
         ui.painter().galley(
             pill_rect.center() - galley.size() / 2.0,
             galley,
@@ -93,8 +133,7 @@ fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, radius
     }
 }
 
-/// One clickable row of a list, as wide as the space it is in and as tall
-/// as a control. `add` lays its contents out left to right; labels inside
+/// One full-width conversation row. `add` lays out its contents, labels inside
 /// do not take the click. `label` names the row to assistive technology.
 pub(crate) fn list_row(
     ui: &mut egui::Ui,
@@ -102,25 +141,43 @@ pub(crate) fn list_row(
     label: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
+    let height = theme::metrics(ui.ctx()).list_height(ui, false);
+    list_row_at_height(ui, height, selected, label, add)
+}
+
+pub(crate) fn list_row_at_height(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let palette = theme::palette(ui.ctx());
-    let height = theme::control_height(ui);
+    let radius = theme::metrics(ui.ctx()).radius as f32;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     if selected {
-        ui.painter().rect_filled(rect, 8.0, palette.active_row());
+        ui.painter().rect_filled(rect, radius, palette.active_row());
+        let indicator = egui::Rect::from_center_size(
+            rect.left_center() + egui::vec2(2.0, 0.0),
+            egui::vec2(3.0, (height - 12.0).max(8.0)),
+        );
+        ui.painter().rect_filled(indicator, 2.0, palette.accent);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 8.0, palette.raise);
+        ui.painter().rect_filled(rect, radius, palette.raise);
     }
-    focus_ring(ui, &response, rect, 8.0);
+    focus_ring(ui, &response, rect, radius);
     let mut content = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     content.style_mut().interaction.selectable_labels = false;
+    content.set_clip_rect(ui.clip_rect().intersect(rect));
+    content.spacing_mut().interact_size.y = height;
     add(&mut content);
     response
 }
@@ -139,7 +196,9 @@ pub(crate) fn chip(
     badge: Option<(&str, Color32)>,
 ) -> egui::Response {
     let palette = theme::palette(ui.ctx());
-    let height = theme::control_height(ui);
+    let metrics = theme::metrics(ui.ctx());
+    let height = metrics.list_height(ui, false);
+    let radius = metrics.radius as f32;
     let galley = egui::WidgetText::from(text).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -153,20 +212,20 @@ pub(crate) fn chip(
             egui::FontId::new(small, fonts::semibold()),
             palette.on_accent,
         );
-        let width = (galley.size().x + 12.0).max(22.0);
+        let width = badge_size(&galley).x;
         (galley, fill, width)
     });
-    let padding = 12.0;
+    let padding = 10.0;
     let badge_room = badge.as_ref().map_or(0.0, |(_, _, width)| width + 8.0);
     let size = egui::vec2(padding * 2.0 + galley.size().x + badge_room, height);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     if selected {
-        ui.painter().rect_filled(rect, 8.0, palette.active_row());
+        ui.painter().rect_filled(rect, radius, palette.active_row());
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 8.0, palette.raise);
+        ui.painter().rect_filled(rect, radius, palette.raise);
     }
-    focus_ring(ui, &response, rect, 8.0);
+    focus_ring(ui, &response, rect, radius);
     let cut = galley.elided;
     ui.painter().galley(
         egui::pos2(
@@ -177,11 +236,11 @@ pub(crate) fn chip(
         palette.text,
     );
     if let Some((galley, fill, width)) = badge {
-        let pill = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - padding - width, rect.center().y - 11.0),
-            egui::vec2(width, 22.0),
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - padding - width / 2.0, rect.center().y),
+            badge_size(&galley),
         );
-        ui.painter().rect_filled(pill, 11.0, fill);
+        ui.painter().rect_filled(pill, pill.height() / 2.0, fill);
         ui.painter().galley(
             pill.center() - galley.size() / 2.0,
             galley,
@@ -308,9 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn a_list_row_fills_the_width_and_follows_the_control_height() {
+    fn a_list_row_fills_the_width_and_follows_the_conversation_height() {
         let ctx = egui::Context::default();
-        for (density, height) in [(Density::Comfortable, 44.0), (Density::Compact, 32.0)] {
+        for (density, height) in [(Density::Comfortable, 30.0), (Density::Compact, 24.0)] {
             theme::apply(
                 &ctx,
                 &DisplayPrefs {
@@ -417,7 +476,7 @@ mod tests {
         let output = frame(&ctx, Vec::new(), |ui| {
             rect = badge_button(ui, "Activity", Some(("2", fill))).rect;
         });
-        assert_eq!(rect.height(), 44.0);
+        assert_eq!(rect.height(), 34.0);
         let texts = texts(&output);
         assert!(texts.contains(&"Activity".to_owned()) && texts.contains(&"2".to_owned()));
         assert!(shapes(&output).iter().any(

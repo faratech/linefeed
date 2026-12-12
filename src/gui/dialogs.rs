@@ -63,6 +63,45 @@ fn settings_help(ui: &mut egui::Ui, text: &str) -> egui::Response {
     .inner
 }
 
+/// Align field starts while space permits. At large text sizes or in a
+/// detached window stack the label so that controls keep their usable width.
+fn form_row(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    let label_width = egui::TextStyle::Body.resolve(ui.style()).size * 9.0;
+    let label = RichText::new(label).color(super::theme::palette(ui.ctx()).muted);
+    if ui.available_width() < label_width + 200.0 {
+        ui.label(label);
+        ui.horizontal_wrapped(contents);
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_width, super::theme::control_height(ui)),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(label_width);
+                    ui.label(label);
+                },
+            );
+            ui.horizontal_wrapped(contents);
+        });
+    }
+}
+
+fn form_field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> bool {
+    let mut changed = false;
+    form_row(ui, label, |ui| {
+        changed = ui
+            .add(
+                TextEdit::singleline(value)
+                    .password(password)
+                    .hint_text(if password { "Optional" } else { "" })
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(ui.available_width().min(360.0)),
+            )
+            .changed();
+    });
+    changed
+}
+
 impl Session {
     /// Restore every Connect-dialog form field from persisted settings,
     /// discarding scratch edits made since the dialog opened (#208).
@@ -199,321 +238,254 @@ impl Session {
         favorites_ui: &mut FavoritesUi,
     ) -> bool {
         let mut connect_requested = false;
-        // ===== Network Presets Section =====
-        egui::CollapsingHeader::new("Quick Connect (Network Presets)")
-            .default_open(favorites.is_empty())
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (name, host, port, tls) in NETWORK_PRESETS {
-                        if ui.small_button(*name).clicked() {
-                            self.apply_unprofiled_endpoint(host, port, *tls);
+        let preset = NETWORK_PRESETS
+            .iter()
+            .find(|(_, host, port, tls)| {
+                self.server_host == *host && self.server_port == *port && self.use_tls == *tls
+            })
+            .map_or("Custom server", |preset| preset.0);
+        form_row(ui, "Network", |ui| {
+            egui::ComboBox::from_id_salt("network_presets")
+                .selected_text(preset)
+                .width(ui.available_width().min(360.0))
+                .show_ui(ui, |ui| {
+                    for &(name, host, port, tls) in NETWORK_PRESETS {
+                        if ui.selectable_label(preset == name, name).clicked() {
+                            self.apply_unprofiled_endpoint(host, port, tls);
                         }
                     }
-                });
-                ui.add_space(4.0);
-                settings_help(
-                    ui,
-                    "Click a network to fill in server details, then click Connect below.",
-                );
-            });
-
+                })
+                .response
+                .on_hover_text("Choose a preset or enter a server address below.");
+        });
+        let mut edited = form_field(ui, "Server", &mut self.server_host, false);
+        form_row(ui, "Port", |ui| {
+            edited |= ui
+                .add(
+                    TextEdit::singleline(&mut self.server_port)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(86.0),
+                )
+                .changed();
+            edited |= ui.checkbox(&mut self.use_tls, "Use TLS").changed();
+        });
+        if edited {
+            self.note_unprofiled_endpoint_edit();
+        }
+        if self.use_tls && self.accept_invalid_certs {
+            ui.colored_label(
+                super::theme::palette(ui.ctx()).danger,
+                "Certificate verification is disabled.",
+            );
+        }
+        form_field(ui, "Nickname", &mut self.nickname, false);
+        form_field(ui, "Username", &mut self.username, false);
+        form_field(ui, "Real name", &mut self.realname, false);
+        form_field(ui, "Password", &mut self.password, true);
         ui.add_space(4.0);
 
-        // ===== Server Favorites Section =====
-        egui::CollapsingHeader::new("Server Favorites")
+        egui::CollapsingHeader::new("Server favorites")
             .default_open(!favorites.is_empty())
             .show(ui, |ui| {
-                if favorites.is_empty() {
-                    ui.label("No saved favorites. Fill in connection details and click 'Save as Favorite'.");
-                } else {
+                if !favorites.is_empty() {
                     // Favorites list with selection
-                    ScrollArea::vertical()
-                        .max_height(120.0)
-                        .show(ui, |ui| {
-                            let mut clicked_idx = None;
-                            let mut connect_idx = None;
-                            let mut toggled_auto = false;
-                            for (idx, fav) in favorites.iter_mut().enumerate() {
-                                let is_selected = favorites_ui.selected == Some(idx);
-                                let text = format!("{} ({}:{})", fav.name, fav.host, fav.port);
-                                let response = ui
-                                    .horizontal(|ui| {
-                                        toggled_auto |= ui
-                                            .checkbox(&mut fav.auto_connect, "")
-                                            .on_hover_text("Connect to this network when Linefeed starts")
-                                            .changed();
-                                        ui.selectable_label(is_selected, &text)
-                                    })
-                                    .inner;
-                                if response.clicked() {
-                                    clicked_idx = Some(idx);
-                                }
-                                if response.double_clicked() {
-                                    // Load and connect on double-click
-                                    clicked_idx = Some(idx);
-                                    connect_idx = Some(idx);
-                                }
+                    ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        let mut clicked_idx = None;
+                        let mut connect_idx = None;
+                        let mut toggled_auto = false;
+                        for (idx, fav) in favorites.iter_mut().enumerate() {
+                            let is_selected = favorites_ui.selected == Some(idx);
+                            let text = format!("{} ({}:{})", fav.name, fav.host, fav.port);
+                            let response = ui
+                                .horizontal(|ui| {
+                                    toggled_auto |= ui
+                                        .checkbox(&mut fav.auto_connect, "")
+                                        .on_hover_text(
+                                            "Connect to this network when Linefeed starts",
+                                        )
+                                        .changed();
+                                    ui.selectable_label(is_selected, &text)
+                                })
+                                .inner;
+                            if response.clicked() {
+                                clicked_idx = Some(idx);
                             }
-                            if let Some(idx) = clicked_idx {
-                                favorites_ui.selected = Some(idx);
+                            if response.double_clicked() {
+                                // Load and connect on double-click
+                                clicked_idx = Some(idx);
+                                connect_idx = Some(idx);
                             }
-                            if toggled_auto {
-                                self.save_config();
-                            }
-                            if let Some(idx) = connect_idx
-                                && let Some(fav) = favorites.get(idx).cloned() {
-                                    self.load_favorite(&fav);
-                                    favorites_ui.editing_profile = self.form_profile.clone();
-                                    connect_requested = true;
-                                }
-                        });
+                        }
+                        if let Some(idx) = clicked_idx {
+                            favorites_ui.selected = Some(idx);
+                        }
+                        if toggled_auto {
+                            self.save_config();
+                        }
+                        if let Some(idx) = connect_idx
+                            && let Some(fav) = favorites.get(idx).cloned()
+                        {
+                            self.load_favorite(&fav);
+                            favorites_ui.editing_profile = self.form_profile.clone();
+                            connect_requested = true;
+                        }
+                    });
 
                     ui.horizontal_wrapped(|ui| {
                         // Load button
                         let has_selection = favorites_ui.selected.is_some();
-                        if ui.add_enabled(has_selection, egui::Button::new("Load")).clicked()
+                        if ui
+                            .add_enabled(has_selection, egui::Button::new("Load"))
+                            .clicked()
                             && let Some(idx) = favorites_ui.selected
-                                && let Some(fav) = favorites.get(idx).cloned() {
-                                    self.load_favorite(&fav);
-                                    favorites_ui.editing_profile = self.form_profile.clone();
-                                }
+                            && let Some(fav) = favorites.get(idx).cloned()
+                        {
+                            self.load_favorite(&fav);
+                            favorites_ui.editing_profile = self.form_profile.clone();
+                        }
 
                         // Delete button
-                        if ui.add_enabled(has_selection, egui::Button::new("Delete")).clicked()
-                            && let Some(idx) = favorites_ui.selected {
-                                favorites_ui.selected = None;
-                                if remove_favorite(favorites, idx) {
-                                    // Only the list changed (#316).
-                                    self.save_config();
-                                }
+                        if ui
+                            .add_enabled(has_selection, egui::Button::new("Delete"))
+                            .clicked()
+                            && let Some(idx) = favorites_ui.selected
+                        {
+                            favorites_ui.selected = None;
+                            if remove_favorite(favorites, idx) {
+                                // Only the list changed (#316).
+                                self.save_config();
                             }
+                        }
 
                         // Connect button
-                        if ui.add_enabled(has_selection, egui::Button::new("Connect")).clicked()
+                        if ui
+                            .add_enabled(has_selection, egui::Button::new("Connect"))
+                            .clicked()
                             && let Some(idx) = favorites_ui.selected
-                                        && let Some(fav) = favorites.get(idx).cloned() {
-                                            self.load_favorite(&fav);
-                                            favorites_ui.editing_profile = self.form_profile.clone();
-                                            connect_requested = true;
-                                        }
+                            && let Some(fav) = favorites.get(idx).cloned()
+                        {
+                            self.load_favorite(&fav);
+                            favorites_ui.editing_profile = self.form_profile.clone();
+                            connect_requested = true;
+                        }
                     });
                 }
-            });
-
-        ui.separator();
-
-        // ===== Server Details =====
-        let mut endpoint_edited = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Server:");
-            endpoint_edited |= ui
-                .add(
-                    TextEdit::singleline(&mut self.server_host)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .desired_width(200.0),
-                )
-                .changed();
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Port:");
-            endpoint_edited |= ui
-                .add(
-                    TextEdit::singleline(&mut self.server_port)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .desired_width(80.0),
-                )
-                .changed();
-            endpoint_edited |= ui.checkbox(&mut self.use_tls, "Use TLS").changed();
-        });
-        if endpoint_edited {
-            self.note_unprofiled_endpoint_edit();
-        }
-        if let Some(error) = self.connection_error() {
-            ui.label(RichText::new(error).color(super::theme::palette(ui.ctx()).danger));
-        }
-
-        if self.use_tls {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(50.0);
-                ui.checkbox(
-                    &mut self.accept_invalid_certs,
-                    "Accept invalid certs (insecure)",
-                );
-            });
-        }
-
-        ui.separator();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Nickname:");
-            ui.add(
-                TextEdit::singleline(&mut self.nickname)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(150.0),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Username:");
-            ui.add(
-                TextEdit::singleline(&mut self.username)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(150.0),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Real name:");
-            ui.add(
-                TextEdit::singleline(&mut self.realname)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(200.0),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Password:");
-            ui.add(
-                TextEdit::singleline(&mut self.password)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .password(true)
-                    .desired_width(150.0),
-            );
-            ui.label("(optional)");
-        });
-
-        ui.separator();
-        ui.heading("SASL Authentication");
-        ui.add_space(4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("SASL User:");
-            ui.add(
-                TextEdit::singleline(&mut self.sasl_username)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(150.0),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("SASL Pass:");
-            ui.add(
-                TextEdit::singleline(&mut self.sasl_password)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .password(true)
-                    .desired_width(150.0),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Mechanism:");
-            egui::ComboBox::from_id_salt("sasl_mechanism")
-                .selected_text(match self.sasl_mechanism {
-                    SaslMechanism::Auto => "Auto",
-                    SaslMechanism::Plain => "PLAIN",
-                    SaslMechanism::External => "EXTERNAL",
-                    SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sasl_mechanism, SaslMechanism::Auto, "Auto");
-                    ui.selectable_value(&mut self.sasl_mechanism, SaslMechanism::Plain, "PLAIN");
-                    ui.selectable_value(
-                        &mut self.sasl_mechanism,
-                        SaslMechanism::External,
-                        "EXTERNAL",
-                    );
-                    ui.selectable_value(
-                        &mut self.sasl_mechanism,
-                        SaslMechanism::ScramSha256,
-                        "SCRAM-SHA-256",
-                    );
-                });
-            ui.checkbox(&mut self.sasl_required, "Require SASL");
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Client cert:");
-            ui.add(
-                TextEdit::singleline(&mut self.tls_client_cert_path)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(260.0)
-                    .hint_text("PEM: certificate(s), or combined with a PKCS#8 key"),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Client key:");
-            ui.add(
-                TextEdit::singleline(&mut self.tls_client_key_path)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(260.0)
-                    .hint_text("optional PKCS#8 PEM; defaults to cert file"),
-            );
-        });
-
-        if !self.sasl_username.is_empty() || !self.sasl_password.is_empty() {
-            ui.label(
-                RichText::new("Auto prefers SCRAM-SHA-256 when advertised, then PLAIN.")
-                    .small()
-                    .color(super::theme::palette(ui.ctx()).muted),
-            );
-        }
-
-        ui.separator();
-        connect_requested |= self.draw_bouncer_editor(ui);
-        self.draw_on_connect_settings(ui);
-        self.draw_upload_settings(ui);
-
-        ui.separator();
-
-        if let Some(id) = favorites_ui.editing_profile.clone()
-            && let Some(favorite) = favorites.iter().find(|favorite| favorite.id == id)
-        {
-            let name = favorite.name.clone();
-            if ui.button(format!("Update favorite: {name}")).clicked() {
-                self.update_favorite(favorites, &id);
-            }
-        }
-
-        // ===== Save as Favorite =====
-        if favorites_ui.show_save_dialog {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Name:");
-                ui.add(
-                    TextEdit::singleline(&mut favorites_ui.new_name)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .desired_width(150.0),
-                );
-                if ui.button("Save").clicked()
-                    && let Some(mut favorite) = self.form_as_favorite(&favorites_ui.new_name)
+                if let Some(id) = favorites_ui.editing_profile.clone()
+                    && let Some(favorite) = favorites.iter().find(|favorite| favorite.id == id)
                 {
-                    if favorites.iter().any(|f| f.id == favorite.id) {
-                        // Saved twice: ids must stay distinct.
-                        favorite.id = super::new_profile_id();
-                        self.form_profile = Some(favorite.id.clone());
+                    let name = favorite.name.clone();
+                    if ui.button(format!("Update favorite: {name}")).clicked() {
+                        self.update_favorite(favorites, &id);
                     }
-                    favorites_ui.editing_profile = Some(favorite.id.clone());
-                    favorites.push(favorite);
-                    favorites_ui.selected = Some(favorites.len() - 1);
-                    // Only the list changed (#316).
-                    self.save_config();
-                    favorites_ui.new_name.clear();
-                    favorites_ui.show_save_dialog = false;
                 }
-                if ui.button("Cancel favorite").clicked() {
-                    favorites_ui.new_name.clear();
-                    favorites_ui.show_save_dialog = false;
+
+                // ===== Save as Favorite =====
+                if favorites_ui.show_save_dialog {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            TextEdit::singleline(&mut favorites_ui.new_name)
+                                .align(egui::Align2::LEFT_CENTER)
+                                .desired_width(150.0),
+                        );
+                        if ui.button("Save").clicked()
+                            && let Some(mut favorite) =
+                                self.form_as_favorite(&favorites_ui.new_name)
+                        {
+                            if favorites.iter().any(|f| f.id == favorite.id) {
+                                // Saved twice: ids must stay distinct.
+                                favorite.id = super::new_profile_id();
+                                self.form_profile = Some(favorite.id.clone());
+                            }
+                            favorites_ui.editing_profile = Some(favorite.id.clone());
+                            favorites.push(favorite);
+                            favorites_ui.selected = Some(favorites.len() - 1);
+                            // Only the list changed (#316).
+                            self.save_config();
+                            favorites_ui.new_name.clear();
+                            favorites_ui.show_save_dialog = false;
+                        }
+                        if ui.button("Cancel favorite").clicked() {
+                            favorites_ui.new_name.clear();
+                            favorites_ui.show_save_dialog = false;
+                        }
+                    });
+                } else {
+                    if ui.button("Save as Favorite").clicked() {
+                        // Pre-fill with server name if empty
+                        if favorites_ui.new_name.is_empty() {
+                            favorites_ui.new_name = self.server_host.clone();
+                        }
+                        favorites_ui.show_save_dialog = true;
+                    }
                 }
             });
-        } else {
-            if ui.button("Save as Favorite").clicked() {
-                // Pre-fill with server name if empty
-                if favorites_ui.new_name.is_empty() {
-                    favorites_ui.new_name = self.server_host.clone();
-                }
-                favorites_ui.show_save_dialog = true;
-            }
+
+        ui.separator();
+        egui::CollapsingHeader::new("SASL Authentication")
+            .default_open(
+                self.sasl_required
+                    || !self.sasl_username.is_empty()
+                    || !self.sasl_password.is_empty(),
+            )
+            .show(ui, |ui| {
+                form_field(ui, "SASL User:", &mut self.sasl_username, false);
+                form_field(ui, "SASL Pass:", &mut self.sasl_password, true);
+                form_row(ui, "Mechanism:", |ui| {
+                    egui::ComboBox::from_id_salt("sasl_mechanism")
+                        .selected_text(match self.sasl_mechanism {
+                            SaslMechanism::Auto => "Auto",
+                            SaslMechanism::Plain => "PLAIN",
+                            SaslMechanism::External => "EXTERNAL",
+                            SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.sasl_mechanism,
+                                SaslMechanism::Auto,
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut self.sasl_mechanism,
+                                SaslMechanism::Plain,
+                                "PLAIN",
+                            );
+                            ui.selectable_value(
+                                &mut self.sasl_mechanism,
+                                SaslMechanism::External,
+                                "EXTERNAL",
+                            );
+                            ui.selectable_value(
+                                &mut self.sasl_mechanism,
+                                SaslMechanism::ScramSha256,
+                                "SCRAM-SHA-256",
+                            );
+                        });
+                    ui.checkbox(&mut self.sasl_required, "Require SASL");
+                });
+
+                settings_help(
+                    ui,
+                    "Auto prefers SCRAM-SHA-256 when advertised, then PLAIN.",
+                );
+            });
+        if self.use_tls {
+            egui::CollapsingHeader::new("TLS and client certificates")
+                .default_open(self.accept_invalid_certs || !self.tls_client_cert_path.is_empty())
+                .show(ui, |ui| {
+                    ui.checkbox(&mut self.accept_invalid_certs, "Accept invalid certs (insecure)");
+                    form_field(ui, "Client cert:", &mut self.tls_client_cert_path, false);
+                    form_field(ui, "Client key:", &mut self.tls_client_key_path, false);
+                    settings_help(ui, "Use a PEM certificate and a PKCS#8 key. Leave the key blank for a combined file.");
+                });
         }
+        egui::CollapsingHeader::new("On Connect")
+            .default_open(!self.auto_join_channels.is_empty() || !self.auto_perform.is_empty())
+            .show(ui, |ui| self.draw_on_connect_settings(ui));
+        egui::CollapsingHeader::new("Bouncer")
+            .default_open(self.bouncer.is_some())
+            .show(ui, |ui| connect_requested |= self.draw_bouncer_editor(ui));
+        self.draw_upload_settings(ui);
         connect_requested
     }
 
@@ -551,10 +523,9 @@ impl Session {
         use super::theme::{Density, MessageFont, ThemeChoice};
         let before = *display;
 
-        ui.heading("Appearance");
+        ui.heading(super::widgets::strong("Appearance"));
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Theme:");
+        form_row(ui, "Theme", |ui| {
             for (choice, label) in [
                 (ThemeChoice::Dark, "Dark"),
                 (ThemeChoice::Light, "Light"),
@@ -563,8 +534,7 @@ impl Session {
                 ui.radio_value(&mut display.theme, choice, label);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Text size:");
+        form_row(ui, "Text size", |ui| {
             ui.add(
                 egui::Slider::new(&mut display.font_size, 10.0..=24.0)
                     .step_by(1.0)
@@ -572,13 +542,11 @@ impl Session {
                     .suffix(" px"),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Spacing:");
+        form_row(ui, "Spacing", |ui| {
             ui.radio_value(&mut display.density, Density::Comfortable, "Comfortable");
             ui.radio_value(&mut display.density, Density::Compact, "Compact");
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Message font:");
+        form_row(ui, "Message font", |ui| {
             ui.radio_value(
                 &mut display.message_font,
                 MessageFont::Proportional,
@@ -594,20 +562,20 @@ impl Session {
             super::theme::apply(ui.ctx(), display);
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Conversation list:");
-            for dock in super::windows::SidebarDock::ALL {
-                ui.radio_value(sidebar_dock, dock, dock.label());
-            }
+        ui.scope(|ui| {
+            form_row(ui, "Conversation list", |ui| {
+                for dock in super::windows::SidebarDock::ALL {
+                    ui.radio_value(sidebar_dock, dock, dock.label());
+                }
+            });
         })
         .response
         .on_hover_text("You can also drag the list by its handle to an edge of the window");
 
         ui.add_space(8.0);
-        ui.heading("Messages");
+        ui.heading(super::widgets::strong("Messages"));
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Timestamps:");
+        form_row(ui, "Timestamps", |ui| {
             const FORMATS: [(&str, &str); 4] = [
                 ("short", "14:05"),
                 ("long", "14:05:32"),
@@ -636,8 +604,7 @@ impl Session {
             super::theme::apply(ui.ctx(), display);
         }
         ui.checkbox(&mut self.hide_join_part, "Hide join, part and quit lines");
-        ui.horizontal(|ui| {
-            ui.label("Max scrollback:");
+        form_row(ui, "Max scrollback", |ui| {
             let mut lines = self.max_scrollback as i32;
             ui.add(
                 egui::DragValue::new(&mut lines)
@@ -652,7 +619,7 @@ impl Session {
         self.draw_display_preview(ui);
 
         ui.add_space(8.0);
-        ui.heading("Highlights");
+        ui.heading(super::widgets::strong("Highlights"));
         ui.add_space(4.0);
 
         ui.label("Extra highlight words (comma-separated):");
@@ -677,7 +644,7 @@ impl Session {
         egui::Frame::NONE
             .fill(palette.bg)
             .stroke(egui::Stroke::new(1.0, palette.line))
-            .corner_radius(10)
+            .corner_radius(super::theme::metrics(ui.ctx()).radius)
             .inner_margin(egui::Margin::symmetric(0, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -689,7 +656,7 @@ impl Session {
                 ]
                 .map(|(nick, text)| ChatMessage::new_fmt(nick, text, &self.timestamp_format));
                 let layout = super::RowLayout {
-                    stacked: ui.available_width() < 520.0,
+                    stacked: ui.available_width() < super::STACK_BELOW_WIDTH,
                     time_width: if self.timestamp_format == "off" {
                         0.0
                     } else {
@@ -711,38 +678,23 @@ impl Session {
     }
 
     fn draw_on_connect_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("On Connect");
-        ui.add_space(4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Auto-join:");
+        form_row(ui, "Auto-join:", |ui| {
             ui.add(
                 TextEdit::singleline(&mut self.auto_join_channels)
                     .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(200.0)
+                    .desired_width(ui.available_width().min(360.0))
                     .hint_text("#chan1, #chan2"),
             );
         });
-
         ui.checkbox(&mut self.set_invisible, "Set invisible (+i)");
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Pre-connect away:");
-            ui.add(
-                TextEdit::singleline(&mut self.pre_away_message)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(220.0),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Persistence profile:");
-            ui.add(
-                TextEdit::singleline(&mut self.persistence_profile)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(180.0),
-            );
-        });
-
+        form_field(ui, "Away message", &mut self.pre_away_message, false);
+        form_field(
+            ui,
+            "Persistence profile",
+            &mut self.persistence_profile,
+            false,
+        );
         ui.add_space(8.0);
         ui.label("Auto-perform (one command per line):");
         ui.add(
@@ -1682,39 +1634,80 @@ impl App {
         #[cfg(test)]
         self.settings_action_rects.clear();
         let available = (ctx.content_rect().size() - Vec2::splat(16.0)).max(Vec2::splat(100.0));
+        let margin = if available.x < 440.0 || available.y < 300.0 {
+            egui::Margin::symmetric(6, 4)
+        } else {
+            egui::Margin::symmetric(16, 10)
+        };
         egui::Window::new("Settings")
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(520.0, 560.0).min(available))
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(margin))
+            .default_size(Vec2::new(580.0, 670.0).min(available))
+            .min_size(Vec2::new(360.0, 280.0).min(available))
             .max_size(available)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("Connection: {network}")).strong());
-                ui.horizontal_wrapped(|ui| {
-                    for (index, label) in ["Connection", "Display", "Behavior", "About"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if ui
-                            .selectable_label(self.settings_tab == index, label)
-                            .clicked()
-                        {
-                            self.settings_tab = index;
+                let palette = super::theme::palette(ctx);
+                let labels = ["Connection", "Display", "Behavior", "About"];
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let tabs_width: f32 = labels
+                    .iter()
+                    .map(|label| {
+                        ui.painter()
+                            .layout_no_wrap((*label).into(), font.clone(), palette.text)
+                            .size()
+                            .x
+                            + 2.0 * ui.spacing().button_padding.x
+                            + ui.spacing().item_spacing.x
+                    })
+                    .sum();
+                ui.horizontal(|ui| {
+                    if tabs_width > ui.available_width() {
+                        egui::ComboBox::from_id_salt("settings_section")
+                            .width(ui.available_width().min(240.0))
+                            .selected_text(labels[self.settings_tab])
+                            .show_ui(ui, |ui| {
+                                for (index, label) in labels.into_iter().enumerate() {
+                                    ui.selectable_value(&mut self.settings_tab, index, label);
+                                }
+                            });
+                    } else {
+                        for (index, label) in labels.into_iter().enumerate() {
+                            ui.selectable_value(&mut self.settings_tab, index, label);
                         }
+                    }
+                    if ui.available_width() > 80.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            super::widgets::truncated(
+                                ui,
+                                RichText::new(&network).small().color(palette.muted),
+                            );
+                        });
                     }
                 });
                 ui.separator();
                 if let Some(error) = self.sessions[active].connection_error() {
-                    ui.colored_label(super::theme::palette(ui.ctx()).danger, error);
+                    super::widgets::truncated(ui, RichText::new(error).color(palette.danger));
                 }
-                let roomy = ctx.content_rect().height() > 450.0;
-                let footer_height = if roomy {
-                    if self.settings_tab == 0 { 110.0 } else { 65.0 }
-                } else { 58.0 };
-                let content_height = (ui.available_height() - footer_height)
-                    .min(ctx.content_rect().height() - footer_height - 120.0)
-                    .max(if roomy { 40.0 } else { 24.0 });
+                // Reserve exactly one action row, including the separator.
+                // Explanatory text lives in the scrolling content and tooltips.
+                let row = super::theme::control_height(ui).max(
+                    ui.text_style_height(&egui::TextStyle::Button).ceil()
+                        + 2.0 * ui.spacing().button_padding.y,
+                );
+                let footer_height =
+                    row + 2.0 * ui.spacing().item_spacing.y + ui.spacing().item_spacing.x + 2.0;
+                let content_height = (ui.available_height() - footer_height).max(0.0);
+                // A long field or help line on a scrolled-off tab must never
+                // enlarge the window and move the pinned actions out of view.
+                let (body_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), content_height),
+                    egui::Sense::hover(),
+                );
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                body.set_clip_rect(ui.clip_rect().intersect(body_rect));
                 ScrollArea::vertical()
                     .id_salt((
                         "settings_content",
@@ -1722,8 +1715,9 @@ impl App {
                         self.settings_tab,
                     ))
                     .max_height(content_height)
-                    .min_scrolled_height(if roomy { 40.0 } else { 24.0 })
-                    .show(ui, |ui| {
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(0.0)
+                    .show(&mut body, |ui| {
                         let tab = self.settings_tab;
                         if tab == 3 {
                             self.settings_tab_about(ui);
@@ -1762,46 +1756,65 @@ impl App {
                                 _ => {}
                             }
                         }
-                        if tab == 2 {ui.checkbox(&mut self.settings.resume_workspace,"Restore workspace and reconnect on startup");self.draw_automation_editor(ui, active);}
+                        if tab == 2 {
+                            ui.checkbox(
+                                &mut self.settings.resume_workspace,
+                                "Restore workspace and reconnect on startup",
+                            );
+                            self.draw_automation_editor(ui, active);
+                        }
                     });
                 ui.separator();
-                if roomy && self.settings_tab == 0 {
-                    ui.label(
-                        RichText::new(
-                            "Save stores connection defaults without reconnecting. Favorites have their own save buttons.",
-                        )
-                        .small()
-                        .color(super::theme::palette(ui.ctx()).muted),
-                    );
-                }
-                if roomy {
-                    ui.label(RichText::new("Global preferences apply immediately. Cancel discards connection edits.")
-                        .small().color(super::theme::palette(ui.ctx()).muted));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if self.settings_tab == 0 {
-                        let session = &self.sessions[active];
-                        let label = if session.is_connected()
-                            || session.is_connecting()
-                            || session.has_worker()
-                        {
-                            "Reconnect"
-                        } else {
-                            "Connect"
-                        };
-                        let response = ui.button(label);
-                        connect |= response.clicked();
+                let footer_width = ui.available_width().min(available.x - margin.sum().x - 2.0);
+                let tight = footer_width < font.size * 21.0 || footer_width < 360.0;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if tight {
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            // Three actions still fit on the smallest
+                            // detached viewport, even with large chat text.
+                            let size = (footer_width / 17.0).min(font.size);
+                            ui.style_mut().override_font_id =
+                                Some(egui::FontId::proportional(size));
+                        }
+                        let response = ui.button("Cancel").on_hover_text(
+                            "Discard connection edits. Global preferences apply immediately.",
+                        );
+                        cancel = response.clicked();
                         #[cfg(test)]
-                        self.settings_action_rects.insert("connect", (response.rect, ui.clip_rect()));
-                    }
-                    let response = ui.button("Save & Close");
-                    save = response.clicked();
-                    #[cfg(test)]
-                    self.settings_action_rects.insert("save", (response.rect, ui.clip_rect()));
-                    let response = ui.button("Cancel");
-                    cancel = response.clicked();
-                    #[cfg(test)]
-                    self.settings_action_rects.insert("cancel", (response.rect, ui.clip_rect()));
+                        self.settings_action_rects
+                            .insert("cancel", (response.rect, ui.clip_rect()));
+                        let label = if tight { "Save" } else { "Save & Close" };
+                        let response = if self.settings_tab == 0 {
+                            ui.button(label)
+                        } else {
+                            super::widgets::primary_button(ui, label)
+                        }
+                        .on_hover_text(
+                            "Save preferences and connection defaults without reconnecting.",
+                        );
+                        save = response.clicked();
+                        #[cfg(test)]
+                        self.settings_action_rects
+                            .insert("save", (response.rect, ui.clip_rect()));
+                        if self.settings_tab == 0 {
+                            let session = &self.sessions[active];
+                            let label = if session.is_connected()
+                                || session.is_connecting()
+                                || session.has_worker()
+                            {
+                                "Reconnect"
+                            } else {
+                                "Connect"
+                            };
+                            let response = super::widgets::primary_button(ui, label);
+                            connect |= response.clicked();
+                            #[cfg(test)]
+                            self.settings_action_rects
+                                .insert("connect", (response.rect, ui.clip_rect()));
+                        }
+                    });
                 });
             });
         // Global preferences remain live across sessions. They never adopt the
@@ -2549,6 +2562,8 @@ mod tests {
     fn the_connection_editor_exposes_authentication_and_automation_while_connected() {
         let (mut app, mut outgoing) = registered_editor();
         let ctx = egui::Context::default();
+        // Inspect every section, including the initially collapsed options.
+        ctx.memory_mut(|memory| memory.set_everything_is_visible(true));
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2608,16 +2623,19 @@ mod tests {
 
     #[test]
     fn settings_footer_buttons_fit_and_work_in_compact_viewports() {
-        for (size, connected) in [
-            (egui::vec2(640.0, 480.0), false),
-            (egui::vec2(320.0, 240.0), false),
-            (egui::vec2(640.0, 480.0), true),
-            (egui::vec2(320.0, 240.0), true),
+        for (size, connected, font_size) in [
+            (egui::vec2(640.0, 480.0), false, 15.0),
+            (egui::vec2(320.0, 240.0), false, 15.0),
+            (egui::vec2(640.0, 480.0), true, 15.0),
+            (egui::vec2(320.0, 240.0), true, 15.0),
+            (egui::vec2(640.0, 480.0), false, 24.0),
+            (egui::vec2(320.0, 240.0), true, 24.0),
         ] {
             for action in ["save", "cancel"] {
                 let mut app = test_app(Settings {
                     server_host: "irc.example".into(),
                     nickname: "me".into(),
+                    font_size,
                     logging_enabled: false,
                     ..Settings::default()
                 });
@@ -2631,6 +2649,7 @@ mod tests {
                     assert!(!app.sessions[0].validate_connection_form());
                 }
                 let ctx = egui::Context::default();
+                app.apply_display(&ctx);
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let frame = |app: &mut App, events: Vec<egui::Event>| {
                     let mut output = ctx.run_ui(
@@ -2655,11 +2674,11 @@ mod tests {
                     let (rect, clip) = app.settings_action_rects[required];
                     assert!(
                         screen.contains_rect(rect),
-                        "{size:?}: {required} {rect:?} outside viewport {screen:?}"
+                        "{size:?} at {font_size}: {required} {rect:?} outside viewport {screen:?}"
                     );
                     assert!(
                         clip.contains_rect(rect),
-                        "{size:?}: {required} {rect:?} clipped by {clip:?}"
+                        "{size:?} at {font_size}: {required} {rect:?} clipped by {clip:?}"
                     );
                 }
                 let point = app.settings_action_rects[action].0.center();

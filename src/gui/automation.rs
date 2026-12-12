@@ -1537,11 +1537,11 @@ mod persistence_tests {
         std::sync::Arc::make_mut(&mut session.automation)
             .aliases
             .push(AliasDef {
-            id: "mylogin".into(),
-            name: "mylogin".into(),
-            scope: None,
-            steps: vec!["/ns IDENTIFY $1".into()],
-        });
+                id: "mylogin".into(),
+                name: "mylogin".into(),
+                scope: None,
+                steps: vec!["/ns IDENTIFY $1".into()],
+            });
         assert!(session.draft_is_sensitive("//mylogin hunter2"));
         assert!(session.draft_is_sensitive("/perform /mylogin hunter2"));
         assert!(!session.draft_is_sensitive("//hello world"));

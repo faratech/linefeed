@@ -64,6 +64,8 @@ InspIRCd, UnrealIRCd, Solanum, Ergo, Bahamut, ircu, Hybrid, and Plexus features.
 - Notices
 
 ### User Experience
+- Comfortable and Compact spacing, adjustable text size, proportional or monospace messages, and light, dark or system themes under **Settings → Display**
+- A resizable People panel that makes room for messages in smaller windows
 - Automatic GitHub Release updates, installed on exit, with checks and restart controls in About
 - Search saved history across networks and conversations, with sender/date filters and clickable historical context
 - Activity center for mentions and private messages, next-unread navigation and last-read dividers
@@ -323,7 +325,7 @@ Nefarious persistence profile. These are sent during registration, before
 
 | Shortcut | Action |
 |----------|--------|
-| `Tab` | Complete nick/command |
+| `Tab` | Complete a nickname or command. Press again to cycle through matches. |
 | `Up/Down` | Command history |
 | `Ctrl+F` | Search saved history in this conversation |
 | `Ctrl+Shift+F` | Search saved history across networks |
@@ -335,7 +337,7 @@ Nefarious persistence profile. These are sent during registration, before
 | `Ctrl+Shift+Tab` | Previous window |
 | `Alt+1`-`Alt+9` | Go to a window by its position in the sidebar |
 | `Ctrl+M` | Maximize / restore the windows |
-| `Page Up/Down` | Scroll chat |
+| `Page Up/Down` | Scroll the active conversation by almost a page while keeping your draft in focus |
 
 ## Configuration
 
@@ -378,6 +380,7 @@ src/
 │   ├── commands.rs      # Slash command processing
 │   ├── dialogs.rs       # Settings, connect, channel list dialogs
 │   ├── formatting.rs    # IRC color parsing, text rendering
+│   ├── scrollback.rs   # In-memory message indexes and reply previews
 │   ├── helpers.rs       # Utility functions
 │   └── logging.rs       # Chat history management
 └── irc/
@@ -395,7 +398,13 @@ Linefeed is designed for low resource usage:
 - **Minimized optimization**: Nothing is drawn while minimized; connections are still serviced 4 times a second
 - **System tray mode**: Near-zero CPU when hidden to tray (Windows)
 - **Batch message processing**: Handles high-traffic events smoothly
+- Message IDs and replies are indexed within each conversation's retained history. New messages update only the affected quotes.
 - **Efficiency Mode**: Uses Windows EcoQoS for power efficiency
+
+To compare message processing with and without IRCv3 message IDs, run
+`cargo test --locked timed_irc_bursts -- --ignored --nocapture`. It reports the
+median duration of three 200-message batches after filling a 1,000-row buffer.
+The test uses synthetic messages and requires no IRC connection.
 
 ## License
 

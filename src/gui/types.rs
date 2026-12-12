@@ -1113,7 +1113,7 @@ pub struct Channel {
     /// Private so that every change passes `users_changed`; read through
     /// `users()`.
     users: Vec<ChannelUser>,
-    pub messages: VecDeque<ChatMessage>,
+    pub(crate) messages: super::scrollback::Scrollback,
     pub unread: usize,
     pub key: Option<String>, // Channel key for auto-rejoin
     pub bans: Vec<BanEntry>,
@@ -1280,7 +1280,7 @@ impl Channel {
             mode_params: Vec::new(),
             created: None,
             users: Vec::new(),
-            messages: VecDeque::new(),
+            messages: Default::default(),
             unread: 0,
             key: None,
             bans: Vec::new(),
@@ -1965,11 +1965,11 @@ impl Channel {
     /// msgid is already here is a duplicate and is not added: returns
     /// whether it was.
     pub fn push_trimmed(&mut self, msg: ChatMessage, max: usize) -> bool {
-        if msg.msgid.as_ref().is_some_and(|msgid| {
-            self.messages
-                .iter()
-                .any(|existing| existing.msgid.as_ref() == Some(msgid))
-        }) {
+        if msg
+            .msgid
+            .as_ref()
+            .is_some_and(|id| self.messages.server_position(id).is_some())
+        {
             return false;
         }
         self.messages.push_back(msg);
@@ -1981,11 +1981,28 @@ impl Channel {
         true
     }
 
+    pub(crate) fn replace_history(&mut self, mut rows: VecDeque<ChatMessage>, max: usize) {
+        if max > 0 && rows.len() > max {
+            rows.drain(..rows.len() - max);
+        }
+        self.messages = rows.into();
+    }
+
     pub fn redact_message(&mut self, msgid: &str) -> bool {
-        let previous_len = self.messages.len();
-        self.messages
-            .retain(|message| message.msgid.as_deref() != Some(msgid));
-        self.messages.len() != previous_len
+        let Some(position) = self.messages.server_position(msgid) else {
+            return false;
+        };
+        // counts_unread remembers whether a row originally counted, even
+        // after reading it. Only a row in the still-unread tail can reduce it.
+        if self.messages[position].counts_unread
+            && self
+                .first_unread_index()
+                .is_some_and(|first| position >= first)
+        {
+            self.unread -= 1;
+        }
+        self.messages.redact(msgid);
+        true
     }
 
     pub fn has_user(&self, nick: &str) -> bool {

@@ -254,7 +254,10 @@ impl WindowManager {
             restore_active: layout.active,
             restore_match: None,
             dirty: false,
-            area: layout.area.and_then(rect_from_array).filter(|r| usable_area(*r)),
+            area: layout
+                .area
+                .and_then(rect_from_array)
+                .filter(|r| usable_area(*r)),
             last_present: Vec::new(),
             adopted: Default::default(),
             sidebar: layout.sidebar.sanitized(),
@@ -649,7 +652,7 @@ fn size_from_array([w, h]: [f32; 2]) -> Option<Vec2> {
 }
 
 /// The edge of the main window the conversation list is docked to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum SidebarDock {
     #[default]
     Left,
@@ -699,7 +702,8 @@ impl SidebarDock {
 #[serde(default)]
 pub(crate) struct SidebarLayout {
     pub dock: SidebarDock,
-    /// Width when docked to a side, in points.
+    /// Width in points, or zero to follow the chosen density.
+    #[serde(skip_serializing_if = "SidebarLayout::automatic_width")]
     pub width: f32,
     /// Height when docked to the top or bottom, in points; 0 means one row.
     pub height: f32,
@@ -715,16 +719,28 @@ impl Default for SidebarLayout {
     }
 }
 
-/// Default width of the conversation list docked to a side.
-pub(crate) const SIDEBAR_DEFAULT_WIDTH: f32 = 248.0;
+/// Unspecified widths follow the current density.
+pub(crate) const SIDEBAR_DEFAULT_WIDTH: f32 = 0.0;
 /// Narrowest the list docked to a side can be made.
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 120.0;
 
 impl SidebarLayout {
+    fn automatic_width(width: &f32) -> bool {
+        *width == SIDEBAR_DEFAULT_WIDTH
+    }
+
+    pub(crate) fn effective_width(self, metrics: super::theme::Metrics) -> f32 {
+        if Self::automatic_width(&self.width) {
+            metrics.sidebar_width
+        } else {
+            self.width
+        }
+    }
+
     /// A layout.json written by hand (or by a bug) cannot make the list
     /// vanish or swallow the window: sizes are finite and within reason.
     fn sanitized(self) -> Self {
-        let width = if self.width.is_finite() {
+        let width = if self.width.is_finite() && !Self::automatic_width(&self.width) {
             self.width.clamp(SIDEBAR_MIN_WIDTH, 4000.0)
         } else {
             SIDEBAR_DEFAULT_WIDTH

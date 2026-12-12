@@ -271,19 +271,14 @@ impl App {
         let Some(channel) = self.sessions[index].conversation_channel(id) else {
             return;
         };
-        let position = |reference: &MessageRef| {
-            channel.messages.iter().position(|message| {
-                reference.archive_id.as_deref() == Some(message.message_key.as_str())
-                    || reference
-                        .server_msgid
-                        .as_ref()
-                        .is_some_and(|id| message.msgid.as_ref() == Some(id))
-            })
-        };
-        if let Some(read) = position(&last_read) {
+        if let Some(read) = channel.messages.position(&last_read) {
             for item in &mut self.activity.items {
-                if item.read_conversation == last_read.conversation
-                    && position(&item.reference).is_some_and(|index| index <= read)
+                if !item.read
+                    && item.read_conversation == last_read.conversation
+                    && channel
+                        .messages
+                        .position(&item.reference)
+                        .is_some_and(|index| index <= read)
                 {
                     item.read = true;
                 }
@@ -567,6 +562,18 @@ mod tests {
         assert_eq!(app.activity.items[0].preview, "<message redacted>");
         assert_eq!(app.activity.items[0].reference, event.reference);
         assert!(!format!("{:?}", app.activity.items).contains("must disappear"));
+    }
+
+    #[test]
+    fn redaction_retires_unread_activity_without_removing_the_notice() {
+        let mut app = app();
+        let entry = event("#room", false, true);
+        let reference = entry.reference.clone();
+        app.handle_attention(entry, "mention", "original", false);
+        assert!(!app.activity.items[0].read);
+        app.redact_activity(&reference);
+        assert!(app.activity.items[0].read);
+        assert_eq!(app.activity.items[0].preview, "<message redacted>");
     }
 
     #[test]

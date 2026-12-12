@@ -72,8 +72,24 @@ pub(crate) struct TimelineView {
     pub restored_hold: bool,
     pub reveal: Option<String>,
     pub pending_offset: Option<f32>,
+    pub scroll_offset: f32,
+    pub viewport_height: f32,
+    pub max_offset: f32,
     pub visible_read: Option<MessageRef>,
     pub actions: Vec<MessageAction>,
+}
+impl TimelineView {
+    pub(super) fn page(&mut self, direction: f32) {
+        // Leave a little overlap between pages for reading continuity.
+        let current = self.pending_offset.unwrap_or(self.scroll_offset);
+        self.pending_offset =
+            Some((current + direction * self.viewport_height * 0.9).clamp(0.0, self.max_offset));
+        self.anchor.get_or_insert_default().at_bottom = false;
+        self.restore_pending = false;
+        self.restored_hold = false;
+        self.hydrating = false;
+        self.reveal = None;
+    }
 }
 #[derive(Clone)]
 pub(crate) enum MessageAction {
@@ -586,7 +602,7 @@ impl Session {
         for message in self
             .conversations
             .values_mut()
-            .flat_map(|channel| channel.messages.iter_mut())
+            .flat_map(|channel| channel.messages.delivery_rows_mut())
             .chain(self.server_messages.iter_mut())
         {
             if let MessageDelivery::Queued {
@@ -609,7 +625,7 @@ impl Session {
         for message in self
             .conversations
             .values_mut()
-            .flat_map(|channel| channel.messages.iter_mut())
+            .flat_map(|channel| channel.messages.delivery_rows_mut())
             .chain(self.server_messages.iter_mut())
         {
             if matches!(message.delivery, MessageDelivery::Queued { .. })
@@ -671,42 +687,6 @@ impl Session {
             ),
         }
     }
-    pub(crate) fn refresh_reply_previews(&mut self, target: &str) {
-        if let Some(channel) = self.channel_mut(target) {
-            let previews: HashMap<String, String> = channel
-                .messages
-                .iter()
-                .filter(|message| !message.is_system)
-                .filter_map(|message| {
-                    message.msgid.as_ref().map(|id| {
-                        (
-                            id.clone(),
-                            format!(
-                                "{}: {}",
-                                message.sender,
-                                super::truncate_chars(
-                                    &super::formatting::strip_irc_formatting(&message.content)
-                                        .replace('\n', " "),
-                                    80
-                                )
-                            ),
-                        )
-                    })
-                })
-                .collect();
-            for message in &mut channel.messages {
-                let preview = message
-                    .reply_to
-                    .as_ref()
-                    .and_then(|id| previews.get(id))
-                    .cloned();
-                if message.reply_preview != preview {
-                    message.reply_preview = preview;
-                    message.presentation_revision = message.presentation_revision.wrapping_add(1);
-                }
-            }
-        }
-    }
     pub(crate) fn handle_message_actions(&mut self) {
         let actions = std::mem::take(&mut self.timeline.borrow_mut().actions);
         for action in actions {
@@ -750,15 +730,7 @@ impl Session {
             let position = |reference: &MessageRef| {
                 self.current_conversation
                     .and_then(|id| self.conversation_channel(id))
-                    .and_then(|channel| {
-                        channel.messages.iter().position(|message| {
-                            reference.archive_id.as_deref() == Some(message.message_key.as_str())
-                                || reference
-                                    .server_msgid
-                                    .as_ref()
-                                    .is_some_and(|id| message.msgid.as_ref() == Some(id))
-                        })
-                    })
+                    .and_then(|channel| channel.messages.position(reference))
             };
             let advances = previous.as_ref().is_none_or(|previous| {
                 match (position(previous), position(&reference)) {
@@ -878,10 +850,7 @@ impl Session {
         let mapping = self.network_support.case_mapping;
         let mut found = false;
         if let Some(channel) = self.channel_mut(target)
-            && let Some(message) = channel
-                .messages
-                .iter_mut()
-                .find(|m| m.msgid.as_deref() == Some(id))
+            && let Some(message) = channel.messages.reaction_target(id)
         {
             found = true;
             if let Some(group) = message.reactions.iter_mut().find(|g| g.emoji == emoji) {
@@ -1862,6 +1831,98 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn echo_updates_waiting_replies_and_duplicate_echo_does_not_claim_another_send() {
+        let (mut session, _rx, id) = session();
+        session.enabled_caps.insert("echo-message".into());
+        for _ in 0..2 {
+            session.add_message_to_channel(
+                "#room",
+                ChatMessage::new_fmt("me", "hello", "short").with_pending_echo(),
+            );
+        }
+        session.add_message_to_channel(
+            "#room",
+            ChatMessage::new_fmt("bob", "reply", "short").with_reply_to(Some("first".into())),
+        );
+        for _ in 0..2 {
+            session.handle_incoming_message(
+                IrcMessage::parse("@msgid=first :me!u@h PRIVMSG #room :hello").unwrap(),
+            );
+        }
+        let rows = &session.conversation_channel(id).unwrap().messages;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].reply_preview.as_deref(), Some("me: hello"));
+        assert!(rows[1].pending_echo && rows[1].msgid.is_none());
+    }
+
+    #[test]
+    fn redacting_only_unread_rows_decrements_the_badge() {
+        let (mut session, _rx, id) = session();
+        session.window_focused = false;
+        session.handle_incoming_message(
+            IrcMessage::parse("@msgid=old :bob!u@h PRIVMSG #room :already read").unwrap(),
+        );
+        session.conversations.channel_mut(id).unwrap().unread = 0;
+        for line in [
+            "@msgid=new :bob!u@h PRIVMSG #room :me, hello",
+            ":bob!u@h REDACT #room old",
+            ":bob!u@h REDACT #room missing",
+        ] {
+            session.handle_incoming_message(IrcMessage::parse(line).unwrap());
+        }
+        assert_eq!(session.conversation_channel(id).unwrap().unread, 1);
+        session.handle_incoming_message(IrcMessage::parse(":bob!u@h REDACT #room new").unwrap());
+        let channel = session.conversation_channel(id).unwrap();
+        assert_eq!(channel.unread, 0);
+        assert_eq!(channel.first_unread_index(), None);
+        assert_eq!(channel.unread_mentions(), 0);
+    }
+
+    /// Run with `cargo test --locked timed_irc_bursts -- --ignored --nocapture`.
+    /// Measure the real incoming-message path with a full, rolling buffer.
+    #[test]
+    #[ignore = "local benchmark, wall time depends on build and machine"]
+    fn timed_irc_bursts() {
+        for tagged in [false, true] {
+            let (mut session, _rx, id) = session();
+            session.window_focused = false;
+            session.max_scrollback = 1000;
+            let mut next = 0;
+            let mut burst = |size| {
+                let start = Instant::now();
+                for _ in 0..size {
+                    next += 1;
+                    let tags = if tagged {
+                        format!("@msgid=id{next} ")
+                    } else {
+                        String::new()
+                    };
+                    let line = format!(
+                        "{tags}:bob!u@h PRIVMSG #room :Update {next} for the release checklist."
+                    );
+                    session.handle_incoming_message(IrcMessage::parse(&line).unwrap());
+                }
+                start.elapsed()
+            };
+            burst(1000);
+            let mut samples = [burst(200), burst(200), burst(200)];
+            samples.sort();
+            eprintln!("200 messages, tagged={tagged}, median {:?}", samples[1]);
+            let channel = session.conversation_channel(id).unwrap();
+            assert_eq!(channel.messages.len(), 1000);
+            assert_eq!(channel.unread, 1600);
+            assert!(
+                channel
+                    .messages
+                    .back()
+                    .unwrap()
+                    .content
+                    .starts_with("Update 1600 ")
+            );
+        }
+    }
+
     #[test]
     fn stable_message_key_survives_authoritative_echo() {
         let (mut session, _, id) = session();

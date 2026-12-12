@@ -1714,7 +1714,7 @@ mod tests {
                     session
                         .conversations
                         .values()
-                        .flat_map(|channel| &channel.messages)
+                        .flat_map(|channel| channel.messages.iter())
                 )
                 .all(|message| !message.content.contains(expected))
         );

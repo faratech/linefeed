@@ -934,10 +934,18 @@ impl Session {
                 if let Some(conversation) = self.current_conversation {
                     if let Some(ch) = self.conversation_channel_mut(conversation) {
                         ch.messages.clear();
+                        ch.unread = 0;
+                    }
+                    if let Some(target) = self.target_name(conversation) {
+                        self.events.push(SessionEvent::ConversationCleared(
+                            self.conversation_key(target),
+                        ));
                     }
                 } else {
                     self.server_messages.clear();
+                    self.server_unread = 0;
                 }
+                *self.timeline.get_mut() = Default::default();
             }
 
             "WHO" => {
@@ -1954,7 +1962,8 @@ impl Session {
                     // Collect matching messages first to avoid borrow issues
                     let matches: Vec<String> = {
                         let messages = if let Some(conversation) = self.current_conversation {
-                            self.conversation_channel(conversation).map(|c| &c.messages)
+                            self.conversation_channel(conversation)
+                                .map(|c| &*c.messages)
                         } else {
                             Some(&self.server_messages)
                         };

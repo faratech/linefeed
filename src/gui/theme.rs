@@ -170,7 +170,13 @@ impl Palette {
 /// Sizes and row options that follow the display preferences.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Metrics {
-    pub density: Density,
+    pub control: f32,
+    pub conversation_row: f32,
+    pub person_row: f32,
+    pub composer: f32,
+    pub sidebar_width: f32,
+    pub people_width: f32,
+    pub radius: u8,
     /// Vertical gap between message rows.
     pub row_gap: f32,
     pub message_font: MessageFont,
@@ -179,16 +185,34 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     fn of(prefs: &DisplayPrefs) -> Self {
-        let row_gap = match prefs.density {
-            Density::Comfortable => 6.0,
-            Density::Compact => 0.0,
-        };
+        let compact = prefs.density == Density::Compact;
+        let size =
+            |comfortable: f32, compact_size: f32| if compact { compact_size } else { comfortable };
+        // Scale the minimum with the text. Custom rows also check the
+        // installed font's line height when the UI is available.
+        let line = (prefs.font_size.clamp(10.0, 24.0) * 1.25).ceil();
+        let control = size(34.0, 28.0).max(line + 8.0);
         Self {
-            density: prefs.density,
-            row_gap,
+            control,
+            conversation_row: size(30.0, 24.0).max(line + 4.0),
+            person_row: size(28.0, 24.0).max(line + 4.0),
+            composer: size(36.0, 30.0).max(control),
+            sidebar_width: size(212.0, 190.0),
+            people_width: size(176.0, 156.0),
+            radius: if compact { 4 } else { 5 },
+            row_gap: size(3.0, 1.0),
             message_font: prefs.message_font,
             color_nicks: prefs.color_nicks,
         }
+    }
+
+    pub(crate) fn list_height(self, ui: &egui::Ui, people: bool) -> f32 {
+        let height = if people {
+            self.person_row
+        } else {
+            self.conversation_row
+        };
+        height.max(ui.text_style_height(&egui::TextStyle::Body).ceil() + 4.0)
     }
 }
 
@@ -215,7 +239,7 @@ pub(crate) fn palette(ctx: &egui::Context) -> Palette {
     applied(ctx).palette
 }
 
-/// Height of buttons, fields and list rows. It lives in egui's own
+/// Height of buttons and fields. It lives in egui's own
 /// spacing, which [`apply`] sets, so that egui's widgets and ours agree.
 pub(crate) fn control_height(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y
@@ -264,7 +288,9 @@ pub(crate) fn apply(ctx: &egui::Context, prefs: &DisplayPrefs) {
     visuals.window_stroke = egui::Stroke::new(1.0, palette.line);
     visuals.selection.bg_fill = palette.active_row();
     visuals.selection.stroke = egui::Stroke::new(1.0, palette.text);
-    let radius = egui::CornerRadius::same(10);
+    let radius = egui::CornerRadius::same(metrics.radius);
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    visuals.menu_corner_radius = radius;
     let widgets = &mut visuals.widgets;
     for (widget, fill, text) in [
         (&mut widgets.noninteractive, palette.panel, palette.text),
@@ -290,11 +316,8 @@ pub(crate) fn apply(ctx: &egui::Context, prefs: &DisplayPrefs) {
     style.visuals = visuals;
 
     style.spacing.item_spacing = egui::vec2(8.0, 4.0);
-    style.spacing.interact_size.y = match prefs.density {
-        Density::Comfortable => 44.0,
-        Density::Compact => 32.0,
-    };
-    style.spacing.button_padding = egui::vec2(12.0, 4.0);
+    style.spacing.interact_size.y = metrics.control;
+    style.spacing.button_padding = egui::vec2(10.0, 3.0);
 
     let font_size = prefs.font_size.clamp(10.0, 24.0);
     for (text_style, size) in [
@@ -386,12 +409,12 @@ mod tests {
         );
         assert_eq!(palette(&ctx).bg, Color32::from_rgb(0xFB, 0xFB, 0xFA));
         assert!(!ctx.global_style().visuals.dark_mode);
-        assert_eq!(ctx.global_style().spacing.interact_size.y, 32.0);
+        assert_eq!(ctx.global_style().spacing.interact_size.y, 31.0);
         assert_eq!(
             ctx.global_style().text_styles[&egui::TextStyle::Body].size,
             18.0
         );
-        assert_eq!(metrics(&ctx).row_gap, 0.0);
+        assert_eq!(metrics(&ctx).row_gap, 1.0);
         assert_eq!(metrics(&ctx).message_font, MessageFont::Monospace);
         assert!(!metrics(&ctx).color_nicks);
     }
@@ -400,7 +423,7 @@ mod tests {
     fn a_context_nothing_was_applied_to_gets_the_dark_comfortable_defaults() {
         let ctx = egui::Context::default();
         assert_eq!(palette(&ctx).bg, Palette::dark().bg);
-        assert_eq!(metrics(&ctx).row_gap, 6.0);
+        assert_eq!(metrics(&ctx).row_gap, 3.0);
     }
 
     #[test]

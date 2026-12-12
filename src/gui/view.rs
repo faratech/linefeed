@@ -9,6 +9,37 @@ use egui::{RichText, ScrollArea, TextEdit};
 use super::{Session, commands};
 use crate::irc::IrcCommand;
 
+/// egui remembers even a default panel size as if the user picked it. Let
+/// that size follow density changes, while keeping pre-existing or dragged
+/// widths (including when a small window temporarily clips the panel).
+fn people_panel_width(ui: &egui::Ui, id: egui::Id, default: f32, maximum: f32) -> f32 {
+    use egui::containers::panel::PanelState;
+    let previous = PanelState::load(ui.ctx(), id).map(|state| state.size().x);
+    ui.data_mut(|data| {
+        let key = id.with("preferred_width");
+        let saved = data.get_persisted::<(f32, f32)>(key);
+        let preference = match (saved, previous) {
+            (Some((preferred, last)), Some(actual)) if (last - actual).abs() < 1.0 => preferred,
+            (Some((preferred, _)), None) => preferred,
+            (_, Some(actual)) => actual,
+            (_, None) => 0.0,
+        };
+        let width = if preference > 0.0 {
+            preference
+        } else {
+            default
+        }
+        .clamp(140.0, maximum);
+        if previous.is_some_and(|actual| (actual - width).abs() >= 1.0) {
+            data.remove::<PanelState>(id);
+        }
+        if saved != Some((preference, width)) {
+            data.insert_persisted(key, (preference, width));
+        }
+        width
+    })
+}
+
 /// The people button's label: "1 person", "12 people".
 fn people_label(count: usize) -> String {
     if count == 1 {
@@ -19,8 +50,6 @@ fn people_label(count: usize) -> String {
 }
 
 impl Session {
-    /// Connection status for the toolbar: state dot, nick, network, lag and
-    /// away message.
     /// The one-line connection summary for the top bar, and whether it
     /// reports something the user should notice (an unencrypted or
     /// unverified link).
@@ -117,13 +146,25 @@ impl Session {
         &mut self,
         ui: &mut egui::Ui,
         network_label: &str,
-        narrow: bool,
         controls: &mut dyn FnMut(&mut egui::Ui),
     ) {
         let salt = (self.id, self.current_conversation);
         let palette = super::theme::palette(ui.ctx());
+        let metrics = super::theme::metrics(ui.ctx());
+        // This may be a small tiled child in a wide root viewport. Base the
+        // decision on the actual space left after docking and resizing.
+        let people_id = ("users", salt);
+        let panel_id = ui.scope_id().with(people_id);
+        let max_people = (ui.available_width() * 0.35).max(140.0);
+        let people_width = people_panel_width(ui, panel_id, metrics.people_width, max_people);
+        let margins = egui::Frame::central_panel(ui.style())
+            .total_margin()
+            .sum()
+            .x;
+        let narrow = ui.available_width() - people_width - margins < super::STACK_BELOW_WIDTH;
+        let popup = ui.available_width() < 400.0;
         self.capture_upload_drop(ui);
-        self.draw_target_header(ui, network_label, narrow, controls);
+        self.draw_target_header(ui, network_label, narrow, popup, controls);
         if self.timeline.borrow().restore_pending {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Restoring saved reading position…").small());
@@ -139,14 +180,15 @@ impl Session {
         }
         if let Some(channel_name) = self.current_target_name().map(str::to_string)
             && self.is_channel_name(&channel_name)
+            && !popup
             && self.people_visible(narrow)
         {
-            egui::Panel::right(("users", salt))
+            egui::Panel::right(people_id)
                 .frame(egui::Frame::side_top_panel(ui.style()).fill(palette.panel))
                 .resizable(true)
-                .default_size(208.0)
+                .default_size(people_width)
                 .min_size(140.0)
-                .max_size((ui.available_width() * 0.35).max(140.0))
+                .max_size(max_people)
                 .show(ui, |ui| self.draw_user_list(ui, &channel_name));
         }
         // Messages and the composer sit on the chat ground; the people
@@ -178,6 +220,7 @@ impl Session {
         ui: &mut egui::Ui,
         network_label: &str,
         narrow: bool,
+        popup: bool,
         controls: &mut dyn FnMut(&mut egui::Ui),
     ) {
         let palette = super::theme::palette(ui.ctx());
@@ -213,12 +256,24 @@ impl Session {
         });
         let mut toggle_people = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 controls(ui);
-                if let Some((label, hover)) = &people
-                    && ui.small_button(label).on_hover_text(hover).clicked()
-                {
-                    toggle_people = true;
+                if let Some((label, hover)) = &people {
+                    if popup {
+                        ui.menu_button(RichText::new(label).small(), |ui| {
+                            ui.set_width(200.0);
+                            ui.set_max_height((ui.ctx().content_rect().height() * 0.55).max(80.0));
+                            self.draw_user_list(ui, &name);
+                        })
+                        .response
+                        .on_hover_text(hover);
+                    } else if super::widgets::window_button(ui, label)
+                        .on_hover_text(hover)
+                        .clicked()
+                    {
+                        toggle_people = true;
+                    }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let heading = egui::TextStyle::Heading.resolve(ui.style()).size;
@@ -233,7 +288,10 @@ impl Session {
                     if let Some(modes) = &modes {
                         response.on_hover_text(modes);
                     }
-                    if let Some(detail) = detail {
+                    if let Some(detail) = detail
+                        && ui.available_width() > 48.0
+                    {
+                        ui.add_space(6.0);
                         super::widgets::truncated(ui, RichText::new(detail).color(palette.muted));
                     }
                 });
@@ -261,7 +319,9 @@ impl Session {
             // Row virtualization: only the visible slice is built each frame,
             // which matters for channels with thousands of users. Headings
             // are rows of the same height as people, so every row is uniform.
-            let row_height = super::theme::control_height(ui);
+            let row_height = super::theme::metrics(ui.ctx()).list_height(ui, true);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().interact_size.y = row_height;
             ScrollArea::vertical()
                 .id_salt(("user_list", self.id, self.current_conversation))
                 .auto_shrink([false, false])
@@ -300,35 +360,46 @@ impl Session {
                             (false, true) => "bot",
                             (false, false) => "",
                         };
-                        let response = super::widgets::list_row(ui, is_selected, nick, |ui| {
-                            // Away is a ring, present a filled dot: told
-                            // apart by shape, not by colour alone.
-                            let dot = if is_away {
-                                palette.faint
-                            } else {
-                                palette.online
-                            };
-                            super::widgets::dot(ui, dot, !is_away);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if !note.is_empty() {
-                                        ui.label(RichText::new(note).small().color(palette.faint));
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            let color =
-                                                if is_away { palette.faint } else { palette.text };
-                                            super::widgets::truncated(
-                                                ui,
-                                                RichText::new(nick).color(color),
+                        let response = super::widgets::list_row_at_height(
+                            ui,
+                            row_height,
+                            is_selected,
+                            nick,
+                            |ui| {
+                                // Away is a ring, present a filled dot: told
+                                // apart by shape, not by colour alone.
+                                let dot = if is_away {
+                                    palette.faint
+                                } else {
+                                    palette.online
+                                };
+                                super::widgets::dot(ui, dot, !is_away);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !note.is_empty() {
+                                            ui.label(
+                                                RichText::new(note).small().color(palette.faint),
                                             );
-                                        },
-                                    );
-                                },
-                            );
-                        });
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let color = if is_away {
+                                                    palette.faint
+                                                } else {
+                                                    palette.text
+                                                };
+                                                super::widgets::truncated(
+                                                    ui,
+                                                    RichText::new(nick).color(color),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
                         if let Some(away_msg) = &user.away {
                             response
                                 .clone()
@@ -399,8 +470,28 @@ impl Session {
     }
 
     fn consume_plain_composer_key(ui: &mut egui::Ui, key: egui::Key) -> bool {
-        ui.input_mut(|input|{let mut pressed=false;input.events.retain(|event|{if matches!(event,egui::Event::Key{key:event_key,pressed:true,modifiers,..} if *event_key==key&&modifiers.is_none()){pressed=true;false}else{true}});pressed})
+        ui.input_mut(|input| {
+            let before = input.events.len();
+            input.events.retain(|event| {
+                !matches!(event, egui::Event::Key { key: pressed, pressed: true, modifiers, .. }
+                    if *pressed == key && modifiers.is_none())
+            });
+            input.events.len() != before
+        })
     }
+
+    fn move_caret_to_end(&mut self, ctx: &egui::Context, id: egui::Id) {
+        let cursor = self.input_text.chars().count();
+        self.composer.cursor = Some(cursor);
+        let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(cursor),
+            )));
+        state.store(ctx, id);
+    }
+
     fn draw_input_row(&mut self, ui: &mut egui::Ui) {
         let input_before = self.input_text.clone();
         let mut send = false;
@@ -413,13 +504,10 @@ impl Session {
                 .current_target_name()
                 .and_then(|target| self.conversations.get(target))
                 .and_then(|channel| {
-                    channel.messages.iter().find(|message| {
-                        reference.archive_id.as_deref() == Some(message.message_key.as_str())
-                            || reference
-                                .server_msgid
-                                .as_ref()
-                                .is_some_and(|id| message.msgid.as_ref() == Some(id))
-                    })
+                    channel
+                        .messages
+                        .position(&reference)
+                        .map(|at| &channel.messages[at])
                 })
                 .map(|message| {
                     format!(
@@ -441,8 +529,14 @@ impl Session {
         if self.attention.show_typing {
             // The line keeps its height when nobody types, so the composer
             // does not jump as people start and stop.
-            let (line, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+            let height = ui
+                .text_style_height(&egui::TextStyle::Small)
+                .ceil()
+                .max(16.0);
+            let (line, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::hover(),
+            );
             let label = self.typing_label();
             if !label.is_empty() {
                 ui.painter().text(
@@ -477,7 +571,20 @@ impl Session {
             if !ime_was_active && !self.composer.ime_active {
                 send = Self::consume_plain_composer_key(ui, egui::Key::Enter);
             }
-            tab_complete = Self::consume_plain_composer_key(ui, egui::Key::Tab);
+            if !ime_was_active
+                && !self.composer.ime_active
+                && Self::consume_plain_composer_key(ui, egui::Key::Tab)
+            {
+                self.handle_tab_completion();
+                tab_complete = self.tab_completion.is_some();
+                if tab_complete {
+                    // egui chose a focus direction at the start of the frame,
+                    // before we consumed Tab. Only a successful completion
+                    // overrides traversal. Shift+Tab and no match still navigate.
+                    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    self.move_caret_to_end(ui.ctx(), input_id);
+                }
+            }
             if !self.input_text.contains('\n') {
                 history_up = Self::consume_plain_composer_key(ui, egui::Key::ArrowUp);
                 history_down = Self::consume_plain_composer_key(ui, egui::Key::ArrowDown);
@@ -492,52 +599,58 @@ impl Session {
         .resolve(ui.style());
         let line_height = ui.fonts_mut(|fonts| fonts.row_height(&input_font))
             + ui.spacing().extra_text_line_spacing;
-        let control_height = super::theme::control_height(ui);
+        let control_height = metrics.composer.max(line_height.ceil() + 6.0);
         let max_height = (line_height * 4.0 + 8.0).max(control_height);
         let hint = self.current_target_name().map_or_else(
             || "Type a message…".to_owned(),
             |target| format!("Message {target}"),
         );
-        let narrow = super::app::narrow(ui.ctx());
+        let narrow = ui.available_width() < 460.0;
         let output = ui
             .scope_builder(
                 egui::UiBuilder::new().scope_id(input_id.with("row")),
                 |ui| {
+                    ui.spacing_mut().interact_size.y = control_height;
                     ui.horizontal_top(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            let send_button = egui::Button::new(
-                                super::widgets::strong("Send").color(palette.on_accent),
-                            )
-                            .fill(palette.accent);
-                            if ui
-                                .add(send_button)
-                                .on_hover_text("Enter sends; Shift+Enter adds a line")
-                                .clicked()
-                            {
-                                send = true;
-                            }
-                            let format_label = if narrow { "Aa" } else { "Format" };
-                            let format = ui.menu_button(format_label, |ui| {
-                                for (label, code) in [
-                                    ("Bold", '\x02'),
-                                    ("Underline", '\x1f'),
-                                    ("Italic", '\x1d'),
-                                    ("Reset formatting", '\x0f'),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        insert = Some(code);
-                                        ui.close();
+                            // Center the buttons inside their own single line.
+                            // The editor alongside them grows down independently.
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), control_height),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if super::widgets::primary_button(ui, "Send")
+                                        .on_hover_text(
+                                            "Enter sends. Shift+Enter starts a new line.",
+                                        )
+                                        .clicked()
+                                    {
+                                        send = true;
                                     }
-                                }
-                                if ui.button("Color…").clicked() {
-                                    self.show_color_picker = true;
-                                    self.color_picker_fg = true;
-                                    ui.close();
-                                }
-                            });
-                            if narrow {
-                                format.response.on_hover_text("Text formatting");
-                            }
+                                    let format_label = if narrow { "Aa" } else { "Format" };
+                                    let format = ui.menu_button(format_label, |ui| {
+                                        for (label, code) in [
+                                            ("Bold", '\x02'),
+                                            ("Underline", '\x1f'),
+                                            ("Italic", '\x1d'),
+                                            ("Reset formatting", '\x0f'),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                insert = Some(code);
+                                                ui.close();
+                                            }
+                                        }
+                                        if ui.button("Color…").clicked() {
+                                            self.show_color_picker = true;
+                                            self.color_picker_fg = true;
+                                            ui.close();
+                                        }
+                                    });
+                                    if narrow {
+                                        format.response.on_hover_text("Text formatting");
+                                    }
+                                },
+                            );
                             // The panel starts at its previous height. Allow the
                             // draft to grow, then shrink the viewport to its text.
                             ui.set_max_height(max_height);
@@ -566,13 +679,6 @@ impl Session {
                 },
             )
             .inner;
-        if metrics.density == super::theme::Density::Comfortable {
-            ui.label(
-                RichText::new("Enter sends. Shift+Enter starts a new line.")
-                    .small()
-                    .color(palette.faint),
-            );
-        }
         if std::mem::take(&mut self.input_focus_request) {
             output.response.request_focus();
             if let Some(cursor) = self.composer.cursor {
@@ -626,9 +732,10 @@ impl Session {
         if history_down {
             self.history_down();
         }
-        if tab_complete {
-            self.handle_tab_completion();
-        } else if self.input_text != input_before {
+        if (history_up || history_down) && self.input_text != input_before {
+            self.move_caret_to_end(ui.ctx(), input_id);
+        }
+        if output.response.changed() || (!tab_complete && self.input_text != input_before) {
             self.reset_tab_completion();
         }
         if self.input_text != input_before && output.response.has_focus() && !send {
@@ -648,6 +755,30 @@ impl Session {
 mod composer_tests {
     use super::*;
     use egui::Color32;
+
+    #[test]
+    fn people_width_tracks_density_until_manually_resized() {
+        use egui::containers::panel::PanelState;
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("resizable_people");
+        let layout = |default, maximum, saved, expected| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                if let Some(width) = saved {
+                    let outer_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
+                    ui.data_mut(|data| data.insert_persisted(id, PanelState { outer_rect }));
+                }
+                assert_eq!(people_panel_width(ui, id, default, maximum), expected);
+            })
+            .textures_delta
+            .clear();
+        };
+        layout(176.0, 300.0, None, 176.0);
+        layout(156.0, 300.0, Some(176.0), 156.0);
+        layout(176.0, 300.0, Some(216.0), 216.0);
+        layout(156.0, 180.0, Some(216.0), 180.0);
+        layout(156.0, 300.0, Some(180.0), 216.0);
+    }
 
     #[test]
     fn the_people_button_counts_one_person_and_several_people() {
@@ -829,6 +960,40 @@ mod composer_tests {
     }
 
     #[test]
+    fn tab_completion_keeps_the_caret_at_the_end_and_accepts_typing() {
+        for (prefix, completed) in [
+            ("Al", "Alina: "),
+            ("hey　Al", "hey　Alina "),
+            ("/jo", "/join "),
+        ] {
+            let mut session = room_session();
+            let channel = session.conversations.get_mut("#room").unwrap();
+            channel.add_user("Alice", crate::gui::UserMode::Normal);
+            channel.add_user("Alina", crate::gui::UserMode::Normal);
+            let ctx = egui::Context::default();
+            session.input_focus_request = true;
+            let mut step = |events| {
+                frame(
+                    &mut session,
+                    &ctx,
+                    egui::vec2(640.0, 240.0),
+                    events,
+                    egui::Modifiers::NONE,
+                );
+            };
+            step(vec![]);
+            step(vec![egui::Event::Text(prefix.into())]);
+            step(vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+            if !prefix.starts_with('/') {
+                step(vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+            }
+            step(vec![egui::Event::Text("hello".into())]);
+            assert_eq!(session.input_text, format!("{completed}hello"));
+            assert!(session.input_had_focus);
+        }
+    }
+
+    #[test]
     fn the_composer_names_its_target_in_the_hint() {
         let ctx = egui::Context::default();
         let size = egui::vec2(640.0, 240.0);
@@ -864,7 +1029,7 @@ mod composer_tests {
             .find(|(rect, fill)| *fill == palette.accent && rect.contains_rect(send))
             .expect("Send is filled with the accent")
             .0;
-        assert_eq!(button.height(), 44.0);
+        assert_eq!(button.height(), 36.0);
         // The last one painted: the panel behind the composer has the same
         // colour in this test.
         let field = fills
@@ -873,14 +1038,17 @@ mod composer_tests {
             .find(|(rect, fill)| *fill == palette.panel && rect.width() > 300.0)
             .expect("the message field is filled with the panel colour")
             .0;
-        assert!(field.height() >= 44.0, "{field:?}");
+        assert!(field.height() >= 36.0, "{field:?}");
         assert!(
             (field.center().y - button.center().y).abs() < 2.0,
             "field and Send line up: {field:?} vs {button:?}"
         );
-        assert!(texts.iter().any(|(text, _, color)| text
-            == "Enter sends. Shift+Enter starts a new line."
-            && *color == palette.faint));
+        assert!((send.center().y - button.center().y).abs() < 2.0);
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _, _)| text.starts_with("Enter sends."))
+        );
     }
 
     #[test]

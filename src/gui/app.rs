@@ -53,6 +53,7 @@ pub(crate) struct FavoritesUi {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WindowShortcut {
     Cycle { reverse: bool },
+    Page { down: bool },
     Close,
     ToggleMaximized,
     Select(usize),
@@ -232,6 +233,7 @@ impl App {
         for item in &mut self.activity.items {
             if matches(&item.reference) {
                 item.preview = "<message redacted>".into();
+                item.read = true;
             }
         }
         if let Some(held) = &mut self.deferred_notification {
@@ -322,30 +324,17 @@ impl App {
                     session.conversation_channel(id).and_then(|channel| {
                         channel
                             .messages
-                            .iter()
-                            .find(|message| {
-                                reference.archive_id.as_deref()
-                                    == Some(message.message_key.as_str())
-                                    || reference
-                                        .server_msgid
-                                        .as_ref()
-                                        .is_some_and(|id| message.msgid.as_ref() == Some(id))
-                            })
-                            .map(|message| (id, message.message_key.clone()))
+                            .position(&reference)
+                            .map(|at| (id, channel.messages[at].message_key.clone()))
                     })
                 });
                 let found = found.or_else(|| {
                     reference.archive_id.as_ref().and_then(|archive_id| {
                         session.conversations.iter().find_map(|(target, channel)| {
-                            channel
-                                .messages
-                                .iter()
-                                .find(|message| &message.message_key == archive_id)
-                                .and_then(|message| {
-                                    session
-                                        .id_for_target(target)
-                                        .map(|id| (id, message.message_key.clone()))
-                                })
+                            channel.messages.key_position(archive_id)?;
+                            session
+                                .id_for_target(target)
+                                .map(|id| (id, archive_id.clone()))
                         })
                     })
                 });
@@ -714,6 +703,13 @@ impl App {
         self.observe_root_input(&ctx);
         self.tick(&ctx, true);
         self.handle_shortcuts(&ctx);
+        // Minimized-size restore frames must not change the toolbar's
+        // measured layout or rescale the saved floating-window geometry.
+        if !super::windows::usable_area(ctx.content_rect()) {
+            self.draw_detached(&ctx);
+            self.finish_frame();
+            return;
+        }
         self.show_dialogs(&ctx);
         self.show_window_switcher(&ctx);
 
@@ -1024,6 +1020,13 @@ impl App {
                         self.navigate_message(reference);
                     }
                     SessionEvent::MessageRedacted(reference) => self.redact_activity(&reference),
+                    SessionEvent::ConversationCleared(conversation) => {
+                        for item in &mut self.activity.items {
+                            if item.read_conversation == conversation {
+                                item.read = true;
+                            }
+                        }
+                    }
                     SessionEvent::OpenSettings => {
                         let conn = self.sessions[index].id;
                         self.open_settings(conn);
@@ -1794,6 +1797,22 @@ impl App {
         if self.dialog_blocks_shortcuts() {
             return Vec::new();
         }
+        let paging = !self.search.open
+            && !self.activity.open
+            && !self.uploads.open
+            && ctx
+                .input(|i| i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::PageDown))
+            && ctx.memory(|memory| {
+                memory.focused().is_none_or(|id| {
+                    self.windows.windows.iter().any(|window| {
+                        id == egui::Id::unique((
+                            "composer",
+                            window.key.conn,
+                            window.key.conversation,
+                        ))
+                    })
+                })
+            });
         ctx.input_mut(|i| {
             let mut shortcuts = Vec::new();
             // A modifier may already have been released by the end of this
@@ -1809,6 +1828,15 @@ impl App {
                 else {
                     return true;
                 };
+                if paging
+                    && modifiers.is_none()
+                    && matches!(key, egui::Key::PageUp | egui::Key::PageDown)
+                {
+                    shortcuts.push(WindowShortcut::Page {
+                        down: *key == egui::Key::PageDown,
+                    });
+                    return false;
+                }
                 let binding = self
                     .automation
                     .config
@@ -1857,6 +1885,18 @@ impl App {
             .map(|window| super::actions::ActionContext { window });
         for shortcut in shortcuts {
             match shortcut {
+                WindowShortcut::Page { down } => {
+                    if let Some(key) = self.windows.active
+                        && let Some(window) = self.windows.get_mut(&key)
+                    {
+                        window
+                            .view
+                            .timeline
+                            .get_mut()
+                            .page(if down { 1.0 } else { -1.0 });
+                        ctx.request_repaint();
+                    }
+                }
                 WindowShortcut::Cycle { reverse } => {
                     self.cycle_window(reverse);
                     self.focus_active_viewport(ctx);
@@ -2375,6 +2415,8 @@ impl App {
                 });
             });
             if rows == ToolbarRows::Two {
+                ui.spacing_mut().interact_size.y =
+                    ui.text_style_height(&egui::TextStyle::Small).ceil() + 2.0;
                 fit.status = ui
                     .horizontal_wrapped(|ui| {
                         self.draw_status_line(ui);
@@ -2627,14 +2669,26 @@ impl App {
             }
         });
         let height = super::theme::control_height(ui);
-        let width = ui.available_width().clamp(120.0, 280.0);
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut self.toolbar_search)
-                .hint_text("Search history (Ctrl+F)")
-                .desired_width(width)
-                .min_size(egui::vec2(0.0, height))
-                .align(egui::Align2::LEFT_CENTER),
-        );
+        let width = ui.available_width().clamp(120.0, 260.0);
+        // Allow for the input margins. Keep the shortcut in a tooltip
+        // when the button group leaves only a short search field.
+        let em = egui::TextStyle::Body.resolve(ui.style()).size;
+        let hint = if width >= em * 13.5 {
+            "Search history (Ctrl+F)"
+        } else if width >= em * 8.5 {
+            "Search history"
+        } else {
+            "Search"
+        };
+        let response = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.toolbar_search)
+                    .hint_text(hint)
+                    .desired_width(width)
+                    .min_size(egui::vec2(0.0, height))
+                    .align(egui::Align2::LEFT_CENTER),
+            )
+            .on_hover_text("Search history (Ctrl+F)");
         if response.lost_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter))
             && !self.toolbar_search.trim().is_empty()
@@ -2674,14 +2728,16 @@ impl App {
         let screen = ctx.content_rect();
         let layout = self.windows.sidebar;
         let vertical = layout.dock.vertical();
+        let metrics = super::theme::metrics(ctx);
+        let sidebar_width = layout.effective_width(metrics);
         // One row of chips and the panel's margins: the shortest a strip
         // across the window can be.
-        let row = ctx.global_style().spacing.interact_size.y + 16.0;
+        let row = metrics.list_height(root_ui, false) + 16.0;
         let (min, max, wanted) = if vertical {
             (
                 SIDEBAR_MIN_WIDTH,
                 (screen.width() * 0.5).max(SIDEBAR_MIN_WIDTH),
-                layout.width,
+                sidebar_width,
             )
         } else {
             let wanted = if layout.height > 0.0 {
@@ -2691,15 +2747,35 @@ impl App {
             };
             (row, ((screen.bottom() - top) / 3.0).max(row), wanted)
         };
+        let salt = ("sidebar", layout.dock);
         let panel = match layout.dock {
-            SidebarDock::Left => egui::Panel::left("sidebar"),
-            SidebarDock::Right => egui::Panel::right("sidebar_right"),
-            SidebarDock::Top => egui::Panel::top("sidebar_top"),
-            SidebarDock::Bottom => egui::Panel::bottom("sidebar_bottom"),
+            SidebarDock::Left => egui::Panel::left(salt),
+            SidebarDock::Right => egui::Panel::right(salt),
+            SidebarDock::Top => egui::Panel::top(salt),
+            SidebarDock::Bottom => egui::Panel::bottom(salt),
         };
+        // A cached egui panel may be from a different density, a smaller
+        // viewport, or before the list was docked on the opposite side.
+        // The user's preferred dimensions are already kept in layout.json.
+        let target = wanted.clamp(min, max);
+        let dragging = ctx.input(|i| i.pointer.is_decidedly_dragging());
+        if !dragging {
+            use egui::containers::panel::PanelState;
+            let id = root_ui.scope_id().with(salt);
+            if let Some(stored) = PanelState::load(ctx, id) {
+                let extent = if vertical {
+                    stored.size().x
+                } else {
+                    stored.size().y
+                };
+                if (extent - target).abs() > 0.75 {
+                    ctx.data_mut(|data| data.remove::<PanelState>(id));
+                }
+            }
+        }
         let shown = panel
             .resizable(true)
-            .default_size(wanted.clamp(min, max))
+            .default_size(target)
             .min_size(min)
             .max_size(max)
             .show(root_ui, |ui| self.draw_sidebar(ui, layout.dock));
@@ -2710,8 +2786,7 @@ impl App {
         } else {
             shown.response.rect.height()
         };
-        let resizing = ctx.input(|i| i.pointer.any_down()) && self.sidebar_drag.is_none();
-        if resizing && (size - wanted).abs() > 0.5 {
+        if dragging && self.sidebar_drag.is_none() && (size - target).abs() > 0.75 {
             if vertical {
                 self.windows.sidebar.width = size;
             } else {
@@ -2724,11 +2799,11 @@ impl App {
             let preview = match target {
                 SidebarDock::Left => egui::Rect::from_min_size(
                     area.min,
-                    egui::vec2(layout.width.min(area.width() * 0.5), area.height()),
+                    egui::vec2(sidebar_width.min(area.width() * 0.5), area.height()),
                 ),
                 SidebarDock::Right => egui::Rect::from_min_max(
                     egui::pos2(
-                        area.right() - layout.width.min(area.width() * 0.5),
+                        area.right() - sidebar_width.min(area.width() * 0.5),
                         area.top(),
                     ),
                     area.max,
@@ -2757,6 +2832,8 @@ impl App {
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui, dock: super::windows::SidebarDock) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = super::theme::metrics(ui.ctx()).list_height(ui, false);
         if dock.vertical() {
             let grip = super::widgets::grip(
                 ui,
@@ -3108,15 +3185,13 @@ impl App {
         let mut restore = None;
         // The window's controls close the header row the window draws.
         self.draw_window_contents(ui, &key, &mut |ui| {
-            if ui
-                .small_button("✕")
+            if super::widgets::window_button(ui, "✕")
                 .on_hover_text("Close (Ctrl+W)")
                 .clicked()
             {
                 action = Some(WindowAction::Close);
             }
-            if ui
-                .small_button("Detach")
+            if super::widgets::window_button(ui, "Detach")
                 .on_hover_text("Open in its own window")
                 .clicked()
             {
@@ -3124,7 +3199,8 @@ impl App {
             }
             // Resting on it opens the snap layouts, as on a floating
             // window's maximize button.
-            let response = ui.small_button("Restore");
+            let response = super::widgets::window_button(ui, "Restore")
+                .on_hover_text("Restore floating windows (Ctrl+M)");
             if response.clicked() {
                 action = Some(WindowAction::Restore);
             }
@@ -3349,31 +3425,49 @@ impl App {
                     self.take_shortcuts(ui.ctx())
                 };
                 let mut reattach_clicked = false;
-                egui::Panel::top(("detached_header", key.conn, key.conversation)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(self.window_title(&key)).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Activity").clicked() {
-                                self.toggle_activity(Some(key));
-                            }
-                            if ui
-                                .small_button("Reattach")
-                                .on_hover_text("Put back inside the main window")
-                                .clicked()
-                            {
-                                reattach_clicked = true;
-                            }
+                let palette = super::theme::palette(ui.ctx());
+                egui::Panel::top(("detached_header", key.conn, key.conversation))
+                    .frame(egui::Frame::side_top_panel(ui.style()).fill(palette.panel))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if super::widgets::window_button(ui, "Activity").clicked() {
+                                        self.toggle_activity(Some(key));
+                                    }
+                                    if super::widgets::window_button(ui, "Reattach")
+                                        .on_hover_text("Put back inside the main window")
+                                        .clicked()
+                                    {
+                                        reattach_clicked = true;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            super::widgets::truncated(
+                                                ui,
+                                                super::widgets::strong(self.window_title(&key)),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
                         });
+                        if let Some(index) = self.session_index(key.conn) {
+                            ui.spacing_mut().interact_size.y =
+                                ui.text_style_height(&egui::TextStyle::Small).ceil();
+                            ui.horizontal_wrapped(|ui| {
+                                self.sessions[index].draw_account_security_status(ui)
+                            });
+                        }
                     });
-                });
-                if let Some(index) = self.session_index(key.conn) {
-                    ui.horizontal_wrapped(|ui| {
-                        self.sessions[index].draw_account_security_status(ui)
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::central_panel(ui.style()).fill(palette.bg))
+                    .show(ui, |ui| {
+                        self.draw_window_contents(ui, &key, &mut |_| {});
                     });
-                }
-                egui::CentralPanel::default().show(ui, |ui| {
-                    self.draw_window_contents(ui, &key, &mut |_| {});
-                });
                 self.draw_activity(ui.ctx(), Some(key));
                 self.show_detached_window_dialogs(ui.ctx(), &key);
                 crate::opener::dispatch_pending_urls(ui.ctx());
@@ -3404,9 +3498,7 @@ impl App {
                 shortcuts.push((key, window_shortcuts));
             }
             let mut moved = false;
-            if !minimized
-                && let Some(window) = self.windows.get_mut(&key)
-            {
+            if !minimized && let Some(window) = self.windows.get_mut(&key) {
                 let pos = outer.map(|r| r.min).filter(|p| p.is_finite());
                 let size = inner
                     .map(|r| r.size())
@@ -3496,7 +3588,6 @@ impl App {
         }
         let view_is_active = self.windows.active == Some(*key);
         let network = self.network_label(&self.sessions[index]);
-        let narrow = narrow(ui.ctx());
         let App {
             sessions, windows, ..
         } = self;
@@ -3513,7 +3604,7 @@ impl App {
                     s.show_channel_info,
                 );
                 s.view_is_active = view_is_active;
-                s.draw_target(ui, &network, narrow, controls);
+                s.draw_target(ui, &network, controls);
                 s.handle_message_actions();
                 (
                     !before.0 && s.show_color_picker,
@@ -3876,7 +3967,7 @@ impl App {
         let mut matched = vec![false; context.len()];
         let mut preserve_live = HashSet::new();
         let mut retained = Vec::new();
-        for existing in channel.messages.drain(..) {
+        for existing in channel.messages.take_rows() {
             let duplicate = context.iter().enumerate().position(|(at, restored)| {
                 !matched[at]
                     && (existing.message_key == restored.message_key
@@ -3915,11 +4006,8 @@ impl App {
         }
         let mut messages: std::collections::VecDeque<_> = context.into_iter().collect();
         Session::merge_catch_up_history(&mut messages, retained.into_iter().collect());
-        channel.messages = messages;
+        channel.replace_history(messages, maximum);
         channel.history_loaded = true;
-        if let Some(target) = self.sessions[index].target_name(id).map(str::to_owned) {
-            self.sessions[index].refresh_reply_previews(&target);
-        }
         if let Some(window) = self.windows.get_mut(&key) {
             let mut timeline = window.view.timeline.borrow_mut();
             timeline.anchor = Some(anchor);
@@ -7926,7 +8014,12 @@ mod tests {
         let ctx = egui::Context::default();
         settled(&mut app, &ctx, 1360.0);
         app.layout_dirty_since = None;
-        let edge = egui::pos2(app.windows.sidebar.width, 400.0);
+        let edge = egui::pos2(
+            app.windows
+                .sidebar
+                .effective_width(super::super::theme::metrics(&ctx)),
+            400.0,
+        );
         drag_pointer(&mut app, &ctx, edge, egui::pos2(600.0, 400.0));
         let width = app.windows.sidebar.width;
         assert!((width - 600.0).abs() < 6.0, "dragged to {width}");
@@ -8232,7 +8325,7 @@ mod tests {
         use super::super::theme::{self, Density, DisplayPrefs};
         let (mut app, _rx_a, _rx_b) = two_networks();
         let ctx = egui::Context::default();
-        for (density, height) in [(Density::Comfortable, 44.0), (Density::Compact, 32.0)] {
+        for (density, height) in [(Density::Comfortable, 34.0), (Density::Compact, 28.0)] {
             theme::apply(
                 &ctx,
                 &DisplayPrefs {
@@ -8314,7 +8407,7 @@ mod tests {
             .texts
             .iter()
             .filter(|(text, rect, _)| {
-                rect.right() <= 248.0
+                rect.right() <= 212.0
                     && rect.top() > 30.0
                     && (text == "Status" || text.starts_with('#'))
             })
@@ -8361,7 +8454,7 @@ mod tests {
             (count.center().y - rust.center().y).abs() < 8.0,
             "{count:?}"
         );
-        assert!(count.right() <= 248.0 && count.left() > rust.right());
+        assert!(count.right() <= 212.0 && count.left() > rust.right());
         let accent = super::super::theme::palette(&ctx).accent;
         assert!(
             painted
@@ -8408,7 +8501,7 @@ mod tests {
         let ctx = egui::Context::default();
         let painted = settled(&mut app, &ctx, 1360.0);
         let (_, row, _) = painted.containing("#xxxx");
-        assert!(row.right() <= 248.0, "{row:?}");
+        assert!(row.right() <= 212.0, "{row:?}");
         // The panel kept its width: the search field is where it was.
         let (hint, _) = painted.text("Search history (Ctrl+F)");
         assert!(hint.left() > 680.0);
@@ -8425,7 +8518,7 @@ mod tests {
             painted
                 .texts
                 .iter()
-                .find(|(text, rect, _)| text == "q79" && rect.right() <= 248.0)
+                .find(|(text, rect, _)| text == "q79" && rect.right() <= 212.0)
                 .map(|(_, rect, _)| *rect)
         };
         let ctx = egui::Context::default();
@@ -8529,7 +8622,7 @@ mod tests {
         let name = painted
             .texts
             .iter()
-            .find(|(text, rect, _)| text == "#rust" && rect.left() > 248.0)
+            .find(|(text, rect, _)| text == "#rust" && rect.left() > 212.0)
             .expect("the header names the conversation")
             .1;
         let (topic, _) = painted.text("Rust talk");
@@ -8634,7 +8727,7 @@ mod tests {
         let name = painted
             .texts
             .iter()
-            .find(|(text, rect, _)| text == "Status" && rect.left() > 248.0)
+            .find(|(text, rect, _)| text == "Status" && rect.left() > 212.0)
             .expect("the header names the status window")
             .1;
         let network = painted
@@ -8689,7 +8782,7 @@ mod tests {
             .iter()
             // On screen: rows being measured are laid out far below it.
             .filter(|(_, rect, _)| {
-                rect.left() > 248.0
+                rect.left() > 212.0
                     && rect.right() < 1100.0
                     && rect.top() > 60.0
                     && rect.bottom() <= 768.0
@@ -8704,6 +8797,142 @@ mod tests {
             .find(|(painted, _, _)| painted == text)
             .map(|(_, rect, color)| (rect, color))
             .unwrap_or_else(|| panic!("{text:?} is not in the chat: {:?}", painted.strings()))
+    }
+
+    #[test]
+    fn paging_scrolls_only_the_active_chat_without_moving_the_composer() {
+        let (mut app, ctx) = rust_with_messages(&[]);
+        for n in 0..120 {
+            feed(&mut app, 0, &format!(":bob!u@h PRIVMSG #rust :line {n}"));
+        }
+        let key = app.windows.active.unwrap();
+        let view = &mut app.windows.get_mut(&key).unwrap().view;
+        view.input_text = "unsent draft".into();
+        view.input_focus_request = true;
+        let before = settled(&mut app, &ctx, 1360.0);
+        assert!(before.has("line 119"));
+        assert!(chat_texts(&before).iter().any(|(text, _, _)| text == "bob"));
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        paint(&mut app, &ctx, 1360.0, vec![press(egui::Key::PageUp)]);
+        let above = settled(&mut app, &ctx, 1360.0);
+        assert!(!above.has("line 119"));
+        assert!(chat_texts(&above).iter().any(|(text, _, _)| text == "bob"));
+        let view = &app.windows.get(&key).unwrap().view;
+        assert!(!view.timeline.borrow().anchor.as_ref().unwrap().at_bottom);
+        assert!(view.input_had_focus);
+        assert_eq!(view.input_text, "unsent draft");
+        paint(&mut app, &ctx, 1360.0, vec![press(egui::Key::PageDown)]);
+        let bottom = settled(&mut app, &ctx, 1360.0);
+        assert!(bottom.has("line 119"));
+        assert!(
+            app.windows
+                .get(&key)
+                .unwrap()
+                .view
+                .timeline
+                .borrow()
+                .anchor
+                .as_ref()
+                .unwrap()
+                .at_bottom
+        );
+    }
+
+    #[test]
+    fn clearing_a_conversation_retires_its_unread_activity() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        feed(
+            &mut app,
+            0,
+            "@msgid=one :bob!u@h PRIVMSG #rust :me: a mention",
+        );
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        app.process_events();
+        assert!(app.activity.items.iter().any(|item| !item.read));
+        app.windows.get_mut(&rust).unwrap().view.input_text = "/clear".into();
+        app.submit_window_input(&rust);
+        app.process_events();
+        assert_eq!(app.sessions[0].conversations["#rust"].unread, 0);
+        assert!(app.activity.items.iter().all(|item| item.read));
+        assert!(app.sessions[0].conversations["#rust"].messages.is_empty());
+    }
+
+    #[test]
+    fn desktop_chat_fits_across_font_scales_and_densities() {
+        use crate::gui::theme::{Density, ThemeChoice};
+        let (mut app, key) = rust_with_topic("A long channel topic for a small conversation");
+        let ctx = egui::Context::default();
+        if super::super::fonts::plan()
+            .proportional
+            .iter()
+            .any(|name| std::path::Path::new(name).is_file())
+        {
+            super::super::fonts::install(&ctx);
+        }
+        let composer = egui::Id::unique(("composer", key.conn, key.conversation));
+        for (width, height, scale) in [
+            (640.0, 480.0, 2.0),
+            (800.0, 600.0, 1.25),
+            (1024.0, 768.0, 1.5),
+            (1366.0, 768.0, 1.0),
+            (1920.0, 1080.0, 2.0),
+        ] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            for (theme, density) in [
+                (ThemeChoice::Dark, Density::Comfortable),
+                (ThemeChoice::Light, Density::Compact),
+            ] {
+                app.settings.theme = theme;
+                app.settings.density = density;
+                app.apply_display(&ctx);
+                for _ in 0..4 {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    ctx.run_ui(input, |ui| app.ui(ui)).textures_delta.clear();
+                }
+                assert_eq!(ctx.pixels_per_point(), scale);
+                let field = ctx.read_response(composer).unwrap().rect;
+                assert!(
+                    screen.contains_rect(field) && field.width() > 200.0,
+                    "{width} at {scale}x, {density:?}: {field:?}"
+                );
+                assert!(field.height() >= super::super::theme::metrics(&ctx).composer - 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn people_yield_to_chat_at_intermediate_widths_without_changing_the_toggle() {
+        let (mut app, key) = rust_with_topic("Rust talk");
+        let ctx = egui::Context::default();
+        app.apply_display(&ctx);
+        for (width, visible) in [
+            (1024.0, true),
+            (800.0, false),
+            (640.0, false),
+            (1024.0, true),
+        ] {
+            let frame = settled(&mut app, &ctx, width);
+            assert_eq!(frame.has("MEMBERS · 2"), visible, "at {width}");
+            assert_eq!(app.windows.get(&key).unwrap().view.people_hidden, None);
+        }
+        let frame = settled(&mut app, &ctx, 800.0);
+        let toggle = frame.text("2 people").0;
+        let shown = click(&mut app, &ctx, 800.0, toggle.center());
+        assert!(shown.has("MEMBERS · 2"));
     }
 
     #[test]
@@ -8897,7 +9126,10 @@ mod tests {
             let mut rows: Vec<(f32, &str)> = painted
                 .texts
                 .iter()
-                .filter(|(_, rect, _)| rect.left() > 1100.0 && rect.top() > 60.0)
+                .filter(|(_, rect, _)| {
+                    rect.left() > 1360.0 - super::super::theme::metrics(&ctx).people_width
+                        && rect.top() > 60.0
+                })
                 .map(|(text, rect, _)| (rect.top(), text.as_str()))
                 .collect();
             rows.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -9070,7 +9302,7 @@ mod tests {
         );
         assert_eq!(
             ctx.global_style().spacing.interact_size.y,
-            32.0,
+            28.0,
             "the compact spacing is in force"
         );
     }
@@ -9252,7 +9484,7 @@ mod tests {
             })
             .expect("the field behind the host")
             .0;
-        assert_eq!(field.height(), 44.0);
+        assert_eq!(field.height(), 34.0);
         assert!(
             (text.center().y - field.center().y).abs() < 2.0,
             "{text:?} in {field:?}"

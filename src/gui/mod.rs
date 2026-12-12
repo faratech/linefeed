@@ -17,6 +17,7 @@ mod history_regressions;
 pub(crate) mod identity;
 mod logging;
 mod message_ui;
+mod scrollback;
 mod search;
 mod snap;
 pub(crate) mod theme;
@@ -102,6 +103,7 @@ pub(crate) enum SessionEvent {
     },
     RevealMessage(identity::MessageRef),
     MessageRedacted(identity::MessageRef),
+    ConversationCleared(identity::ConversationKey),
     /// A desktop notification; the App applies focus, the setting and rate
     /// limits (`App::notify`).
     Notify {
@@ -1334,12 +1336,7 @@ impl Session {
         if message.msgid.as_ref().is_some_and(|id| {
             self.id_for_target(target_name)
                 .and_then(|conversation| self.conversation_channel(conversation))
-                .is_some_and(|channel| {
-                    channel
-                        .messages
-                        .iter()
-                        .any(|message| message.msgid.as_ref() == Some(id))
-                })
+                .is_some_and(|channel| channel.messages.server_position(id).is_some())
         }) {
             return;
         }
@@ -2031,7 +2028,7 @@ impl Session {
             channel.abandon_mode_list_bursts();
             // Only the transport that queued a local row can confirm it.
             // A new socket's identical send must acquire its own identity.
-            for message in &mut channel.messages {
+            for message in channel.messages.delivery_rows_mut() {
                 message.pending_echo = false;
             }
         }
@@ -2825,7 +2822,15 @@ impl Session {
         // session sent are candidates: rows loaded from the local log also
         // lack a msgid and server-time, and stamping one of those would
         // leave the new row unconfirmed.
-        let Some(local) = channel.messages.iter_mut().find(|candidate| {
+        // Replaying an echo must not claim the next identical pending send.
+        if echoed
+            .msgid
+            .as_ref()
+            .is_some_and(|id| channel.messages.server_position(id).is_some())
+        {
+            return true;
+        }
+        let Some(index) = channel.messages.iter().position(|candidate| {
             candidate.pending_echo
                 && !candidate.is_system
                 && candidate.msgid.is_none()
@@ -2836,17 +2841,12 @@ impl Session {
         }) else {
             return false;
         };
-        local.pending_echo = false;
-        local.delivery = message_ui::MessageDelivery::Confirmed;
-        local.timestamp.clone_from(&echoed.timestamp);
-        local.server_time.clone_from(&echoed.server_time);
-        local.msgid.clone_from(&echoed.msgid);
-        local.account.clone_from(&echoed.account);
-        local.oper.clone_from(&echoed.oper);
-        local.reply_to.clone_from(&echoed.reply_to);
-        local.presentation_revision = local.presentation_revision.wrapping_add(1);
-        let archived = local.clone();
+        channel.messages.confirm_echo(index, echoed);
+        let archived = channel.messages[index].clone();
         self.record_archive_message(target, &archived, false);
+        if let Some(id) = &archived.msgid {
+            self.apply_pending_reactions(target, id);
+        }
         true
     }
 
@@ -3052,16 +3052,12 @@ impl Session {
             HistoryDirection::Before => messages.first().and_then(Self::message_reference),
             HistoryDirection::After => messages.last().and_then(Self::message_reference),
         };
-        let existing_ids: std::collections::HashSet<String> = self.conversations[&key]
-            .messages
-            .iter()
-            .filter_map(|message| message.msgid.clone())
-            .collect();
+        let existing = &self.conversations[&key].messages;
+        let mut page_ids = std::collections::HashSet::new();
         messages.retain(|message| {
-            message
-                .msgid
-                .as_ref()
-                .is_none_or(|msgid| !existing_ids.contains(msgid))
+            message.msgid.as_ref().is_none_or(|msgid| {
+                existing.server_position(msgid).is_none() && page_ids.insert(msgid.clone())
+            })
         });
         if batch.request.placement == HistoryPlacement::Append {
             Self::drop_rows_shown_without_identity(
@@ -3290,15 +3286,14 @@ impl Session {
         history.extend(messages.drain(..));
 
         if let Some(channel) = self.conversations.get_mut(&key) {
+            let mut rows = channel.messages.take_rows();
             if batch.request.placement == HistoryPlacement::Prepend {
-                history.append(&mut channel.messages);
-                channel.messages = history;
+                history.append(&mut rows);
+                rows = history;
             } else {
-                Self::merge_catch_up_history(&mut channel.messages, history);
+                Self::merge_catch_up_history(&mut rows, history);
             }
-            while channel.messages.len() > self.max_scrollback {
-                channel.messages.pop_front();
-            }
+            channel.replace_history(rows, self.max_scrollback);
         }
         let pending_ids: Vec<_> = self
             .conversations
@@ -3314,7 +3309,6 @@ impl Session {
         for id in pending_ids {
             self.apply_pending_reactions(&key, &id);
         }
-        self.refresh_reply_previews(&key);
         if !arrivals.is_empty() {
             if arrivals_unread && let Some(channel) = self.conversations.get_mut(&key) {
                 channel.unread = channel.unread.saturating_add(arrivals.len());
@@ -5066,27 +5060,19 @@ impl Session {
         let Some(channel) = self.conversations.channel_mut(survivor) else {
             return;
         };
-        while let Some(message) = retired.messages.pop_back() {
-            let duplicate = message.msgid.as_ref().is_some_and(|msgid| {
-                channel
-                    .messages
-                    .iter()
-                    .any(|row| row.msgid.as_ref() == Some(msgid))
-            });
-            if !duplicate {
-                channel.messages.push_front(message);
-            }
-        }
+        let mut earlier = retired.messages.take_rows();
+        earlier.retain(|row| {
+            row.msgid
+                .as_ref()
+                .is_none_or(|id| channel.messages.server_position(id).is_none())
+        });
+        earlier.append(&mut channel.messages.take_rows());
+        channel.replace_history(earlier, self.max_scrollback);
         channel.unread = channel.unread.saturating_add(retired.unread);
         channel.joined |= retired.joined;
         channel.history_loaded |= retired.history_loaded;
         channel.merge_metadata_from(&retired);
         channel.merge_users(retired.into_users());
-        if self.max_scrollback > 0 {
-            while channel.messages.len() > self.max_scrollback {
-                channel.messages.pop_front();
-            }
-        }
     }
 
     fn redirect_conversation(&mut self, survivor: ConversationId, retired: ConversationId) {
@@ -5507,11 +5493,8 @@ impl Session {
                                 self.load_local_history_fallback(&owner_target)
                             && let Some(channel) = self.conversations.get_mut(&owner_target)
                         {
-                            history.append(&mut channel.messages);
-                            channel.messages = history;
-                            while channel.messages.len() > self.max_scrollback {
-                                channel.messages.pop_front();
-                            }
+                            history.append(&mut channel.messages.take_rows());
+                            channel.replace_history(history, self.max_scrollback);
                         }
                         self.add_message_to_channel(&owner_target, message);
                     } else {
@@ -5558,8 +5541,8 @@ impl Session {
                     .and_then(|channel| {
                         channel
                             .messages
-                            .iter()
-                            .find(|message| message.msgid.as_ref() == Some(msgid))
+                            .server_position(msgid)
+                            .map(|index| &channel.messages[index])
                     })
                     .map(|message| self.live_message_reference(target, message))
                     .unwrap_or_else(|| identity::MessageRef {
@@ -5594,7 +5577,6 @@ impl Session {
                         self.max_scrollback,
                     );
                 }
-                self.refresh_reply_previews(target);
             }
 
             IrcCommand::Rename(old, new, reason) => {
@@ -7855,12 +7837,9 @@ impl Session {
             self.conversations.insert(key.clone(), new_channel);
         }
         if msg.msgid.as_ref().is_some_and(|msgid| {
-            self.conversations.get(&key).is_some_and(|channel| {
-                channel
-                    .messages
-                    .iter()
-                    .any(|existing| existing.msgid.as_ref() == Some(msgid))
-            })
+            self.conversations
+                .get(&key)
+                .is_some_and(|channel| channel.messages.server_position(msgid).is_some())
         }) {
             return;
         }
@@ -7901,7 +7880,6 @@ impl Session {
         if let Some(id) = pending_id {
             self.apply_pending_reactions(&key, &id);
         }
-        self.refresh_reply_previews(&key);
         if seen {
             self.mark_target_read(&key);
         }
@@ -9017,6 +8995,9 @@ impl Session {
                     idx + input[idx..].chars().next().map_or(1, char::len_utf8)
                 });
                 let prefix = input[start..].to_string();
+                if prefix.is_empty() {
+                    return;
+                }
                 let suffix = if start == 0 { ": " } else { " " };
                 (
                     prefix.clone(),
@@ -9111,7 +9092,7 @@ impl Session {
     /// the scrollbar range, and stick-to-bottom exact.
     pub fn draw_scrollback(&self, ui: &mut egui::Ui, available_height: f32) -> ScrollbackStats {
         let messages = if let Some(channel_name) = self.current_target_name() {
-            self.conversations.get(channel_name).map(|c| &c.messages)
+            self.conversations.get(channel_name).map(|c| &*c.messages)
         } else {
             Some(&self.server_messages)
         };
@@ -9215,10 +9196,14 @@ impl Session {
                 let row_at = |index: usize, msg: &ChatMessage| RowContext {
                     my_nick: &my_nick,
                     layout,
-                    show_nick: !continues_previous(
-                        index.checked_sub(1).and_then(|before| msgs.get(before)),
-                        msg,
-                    ),
+                    // Stacked messages have no permanent sender column. Keep
+                    // the sender and time with the text when scrolling.
+                    show_nick: layout.stacked
+                        || marker_index == Some(index)
+                        || !continues_previous(
+                            index.checked_sub(1).and_then(|before| msgs.get(before)),
+                            msg,
+                        ),
                     marker: marker_index == Some(index),
                 };
 
@@ -9334,7 +9319,12 @@ impl Session {
                         }
                         // Warm cache at this point: pass 1 measured everything.
                         cy += msg.row_height.get().height + gap;
-                        let context = row_at(i, msg);
+                        let mut context = row_at(i, msg);
+                        // The top of a run may be far above the viewport. In
+                        // columns the reserved cell costs no extra height.
+                        if !layout.stacked && i == first_idx + usize::from(first_fraction > 0.01) {
+                            context.show_nick = true;
+                        }
                         let row = rows_ui.scope_builder(
                             egui::UiBuilder::new()
                                 .id_salt((&msg.message_key, "row"))
@@ -9405,6 +9395,9 @@ impl Session {
         let target = self.current_target_name();
         {
             let mut timeline = self.timeline.borrow_mut();
+            timeline.scroll_offset = output.state.clamped_offset().y;
+            timeline.viewport_height = output.inner_rect.height();
+            timeline.max_offset = (output.content_size.y - timeline.viewport_height).max(0.0);
             if let Some(target) = target {
                 if !restore || !timeline.restore_pending || scroll_interaction {
                     timeline.anchor = Some(identity::ScrollAnchor {
@@ -9423,6 +9416,11 @@ impl Session {
                     timeline.visible_read =
                         last_visible.map(|message| self.live_message_reference(target, message));
                 }
+            } else {
+                timeline.anchor = Some(identity::ScrollAnchor {
+                    at_bottom,
+                    ..Default::default()
+                });
             }
             if restore
                 && !timeline.hydrating
@@ -16191,7 +16189,7 @@ mod recovery_and_echo_regressions {
             let rows: Vec<_> = app
                 .conversations
                 .values()
-                .flat_map(|channel| &channel.messages)
+                .flat_map(|channel| channel.messages.iter())
                 .filter(|row| !row.is_system)
                 .collect();
             assert_eq!(rows.len(), wire.len(), "{command}");
@@ -16308,7 +16306,7 @@ mod recovery_and_echo_regressions {
             assert!(
                 app.conversations
                     .values()
-                    .flat_map(|channel| &channel.messages)
+                    .flat_map(|channel| channel.messages.iter())
                     .all(|row| !row.content.contains(&"s".repeat(32)))
             );
         }

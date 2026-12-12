@@ -1550,9 +1550,6 @@ mod tests {
             }]);
         }
         assert!(app.account_history.whois.len() <= 256);
-        assert_eq!(
-            app.account_history.whois.back().unwrap().target,
-            "nick299"
-        );
+        assert_eq!(app.account_history.whois.back().unwrap().target, "nick299");
     }
 }

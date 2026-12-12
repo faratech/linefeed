@@ -6,15 +6,16 @@ channel and private-message query, in the style of mIRC.
 
 ## Connecting to several networks
 
-- **Window → New connection...** opens a fresh status window with the Connect
-  dialog. Pick a saved favorite or fill in a server and click Connect.
+- **Window → New connection...** opens a fresh status window and the
+  **Connection** tab in Settings. Choose a **Network** preset or enter a
+  server address, check the port, TLS and nickname, then click **Connect**.
+  Expand **Server favorites** to load or save a profile. The other sections
+  contain SASL, client certificates, on-connect commands and bouncer options.
 - `/server -m <host> [port]` connects to another server in a new status
   window. Like `/server`, it never reuses the current network's password,
   SASL credentials or auto-perform.
 - `/server <host> [port]` still switches the current connection.
-- Each favorite in the Connect dialog has a checkbox: checked favorites
-  connect automatically when Linefeed starts. Without any, Linefeed starts
-  with one status window and the Connect dialog, as before.
+- Check a favorite to connect automatically when Linefeed starts.
 - Linefeed refuses a second connection to the same server, port and TLS
   setting as a live one and brings the existing status window forward:
   both would share log files and nick state.
@@ -27,6 +28,12 @@ count, and with `@` and the count in orange when you were mentioned. Click
 a window to make it active. In a window narrower than 720 px the sidebar is
 replaced by a button at the start of the top bar that names the active
 window and opens the same list.
+
+**Settings → Display** offers Comfortable and Compact spacing. Both respect
+your text size and manually resized panels. Each chat window hides the People
+list when it would leave too little room for messages. Click the people count
+beside the topic to show or hide the list. In a very small window, the same
+button opens the list as a popup.
 
 - **Maximized** (the default): only the active window is shown and it
   fills the main window, as in earlier versions.
