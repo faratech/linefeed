@@ -2265,6 +2265,69 @@ fn process_task(
     Ok(())
 }
 
+/// Whether projecting `record` would leave the index as it is, as when a
+/// server replays history that is already stored (#463).
+fn already_stored(db: &Connection, record: &ArchiveRecord) -> Result<bool, String> {
+    let conversation = serde_json::to_string(&record.conversation).map_err(describe)?;
+    let id = match &record.msgid {
+        Some(msgid) => db
+            .one(
+                "SELECT id FROM records WHERE conversation=?1 AND msgid=?2",
+                params![conversation, msgid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(describe)?,
+        None => Some(record.id.clone()),
+    };
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    // A second row under the incoming id still has to be merged away.
+    if id != record.id && load_record(db, &record.id)?.is_some() {
+        return Ok(false);
+    }
+    let data: Option<String> = db
+        .one("SELECT data FROM records WHERE id=?1", [&id], |r| r.get(0))
+        .optional()
+        .map_err(describe)?;
+    let Some(data) = data else {
+        return Ok(false);
+    };
+    let stored: ArchiveRecord = serde_json::from_str(&data).map_err(describe)?;
+    // What `project_inner` would write over it.
+    let mut merged = record.clone();
+    merged.id = id;
+    merged.received_at = stored.received_at.or(merged.received_at);
+    merged.text_span = merged.text_span.or(stored.text_span);
+    merged.redacted |= stored.redacted;
+    if merged.redacted {
+        merged.body.clear();
+    }
+    if serde_json::to_string(&merged).map_err(describe)? != data {
+        return Ok(false);
+    }
+    // Reactions live in their own table, where one may have been withdrawn.
+    if let Some(msgid) = &record.msgid {
+        for group in &record.reactions {
+            for actor in &group.actors {
+                let known: bool = db
+                    .one(
+                        "SELECT EXISTS(SELECT 1 FROM reactions
+                           WHERE conversation=?1 AND msgid=?2 AND actor=?3 AND emoji=?4)",
+                        params![conversation, msgid, actor, group.emoji],
+                        |r| r.get(0),
+                    )
+                    .map_err(describe)?;
+                if !known {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Journal and project one queued event.
 fn apply_event(
     mut event: JournalEvent,
@@ -2273,6 +2336,11 @@ fn apply_event(
     client: &ArchiveClient,
 ) -> Result<(), String> {
     withhold_redacted_body(db, &mut event)?;
+    if let JournalEvent::Upsert { record } = &event
+        && already_stored(db, record)?
+    {
+        return Ok(());
+    }
     if let Some(file) = journal {
         match file.append(&event) {
             Ok(()) => {}
@@ -4846,6 +4914,49 @@ mod tests {
         service.client.redact(conversation("#a"), "two".into());
         synced(&service);
         assert!(journal_bytes(&root).len() > before);
+    }
+
+    #[test]
+    fn replayed_history_already_stored_is_not_journaled_again() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        let mut row = record("#a", "said once", "one");
+        row.server_time = Some("2026-01-02T03:04:05.000Z".into());
+        row.received_at = Some(100);
+        assert!(service.client.upsert(row.clone()));
+        synced(&service);
+        let stored = journal_bytes(&root).len();
+        // The same history row, under the new ids a later session gives it.
+        let mut replay = row.clone();
+        replay.id = new_record_id();
+        replay.received_at = Some(900);
+        assert!(service.client.upsert(replay.clone()));
+        assert!(service.client.upsert(row.clone()));
+        synced(&service);
+        assert_eq!(
+            journal_bytes(&root).len(),
+            stored,
+            "an unchanged row was journaled"
+        );
+        assert_eq!(context_of(&service, &replay).len(), 1);
+        // Anything new about it is kept.
+        replay.account = Some("alice-account".into());
+        assert!(service.client.upsert(replay.clone()));
+        synced(&service);
+        let with_account = journal_bytes(&root).len();
+        assert!(with_account > stored);
+        assert_eq!(
+            context_of(&service, &replay)[0].account.as_deref(),
+            Some("alice-account")
+        );
+        replay.reactions = vec![crate::gui::message_ui::ReactionGroup {
+            emoji: "+1".into(),
+            actors: vec!["bob".into()],
+        }];
+        assert!(service.client.upsert(replay.clone()));
+        synced(&service);
+        assert!(journal_bytes(&root).len() > with_account);
+        assert_eq!(context_of(&service, &replay)[0].reactions.len(), 1);
     }
 
     #[test]
