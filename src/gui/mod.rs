@@ -9433,7 +9433,9 @@ impl Session {
         };
 
         let mut painted_offset = 0.0;
-        let mut first_visible = None;
+        // The row to come back to after a restart. Notices are not archived, so
+        // it is the first one that is.
+        let mut first_kept = None;
         let mut last_visible = None;
         let mut reveal_offset = None;
         let mut first_fraction = 0.0;
@@ -9568,7 +9570,10 @@ impl Session {
                         first_idx = i;
                         first_y = y;
                         first_fraction = ((viewport.min.y - y) / height.max(1.0)).clamp(0.0, 1.0);
-                        first_visible = Some(msg);
+                    }
+                    if first_kept.is_none() && !msg.no_log && bottom >= viewport.min.y {
+                        let fraction = if first_idx == i { first_fraction } else { 0.0 };
+                        first_kept = Some((msg, fraction));
                     }
                     if bottom <= viewport.max.y {
                         last_visible = Some(msg);
@@ -9752,9 +9757,9 @@ impl Session {
             } else if let Some(target) = target {
                 if !restore || !timeline.restore_pending || scroll_interaction {
                     timeline.anchor = Some(identity::ScrollAnchor {
-                        message: first_visible
-                            .map(|message| self.live_message_reference(target, message)),
-                        fraction: first_fraction,
+                        message: first_kept
+                            .map(|(message, _)| self.live_message_reference(target, message)),
+                        fraction: first_kept.map_or(0.0, |(_, fraction)| fraction),
                         at_bottom,
                     });
                 }

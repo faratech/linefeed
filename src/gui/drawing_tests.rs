@@ -937,3 +937,55 @@ fn the_narrow_people_list_does_not_reopen_in_a_new_window() {
     let open = ctx.data(|data| data.get_temp::<u64>(key));
     assert_eq!(open, None, "the list opened by itself");
 }
+
+/// Notices are not archived: after a restart nothing could find one again.
+#[test]
+fn the_saved_reading_position_is_a_row_kept_in_history() {
+    let mut app = session();
+    let notice = |n| ChatMessage::system(&format!("notice {n}")).without_logging();
+    let mut rows = chatter(0..100);
+    rows.extend((0..100).map(notice));
+    rows.extend(chatter(100..200));
+    rows.extend((100..200).map(notice));
+    let keys: Vec<_> = rows.iter().map(|row| row.message_key.clone()).collect();
+    open(&mut app, rows);
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 900.0);
+    // Puts a row at the top of the view, partly scrolled out.
+    let read_from = |app: &mut Session, row: usize| {
+        let gap = super::theme::metrics(&ctx).row_gap;
+        let messages = &channel(app).messages;
+        let mut heights = messages.iter().map(|row| row.row_height.get().height + gap);
+        let above: f32 = heights.by_ref().take(row).sum();
+        {
+            let mut timeline = app.timeline.borrow_mut();
+            timeline.pending_offset = Some(above + 4.0);
+            timeline.anchor.get_or_insert_default().at_bottom = false;
+        }
+        for _ in 0..3 {
+            frame(app, &ctx, 900.0);
+        }
+        assert_eq!(reading(app).0, keys[row], "another row is at the top");
+        app.timeline.borrow().anchor.clone().unwrap()
+    };
+    let saved = |anchor: &super::identity::ScrollAnchor| {
+        let message = anchor.message.as_ref()?;
+        message.archive_id.clone()
+    };
+    let own = read_from(&mut app, 50);
+    assert_eq!(saved(&own).as_ref(), Some(&keys[50]));
+    assert!(own.fraction > 0.0);
+    // Among notices, further than a screen from the next message.
+    let next = read_from(&mut app, 120);
+    assert_eq!(saved(&next).as_ref(), Some(&keys[200]));
+    assert_eq!(next.fraction, 0.0, "how far into another row");
+    // Only notices follow, and none of them will be there again.
+    let last = read_from(&mut app, 320);
+    assert_eq!(saved(&last), None);
+    assert!(!last.at_bottom, "the view follows new messages");
+    let view = super::windows::TargetView {
+        timeline: std::mem::take(&mut app.timeline),
+        ..Default::default()
+    };
+    assert!(view.workspace_state().viewport.unwrap().at_bottom);
+}

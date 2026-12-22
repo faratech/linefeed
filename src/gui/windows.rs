@@ -114,7 +114,12 @@ impl TargetView {
             draft: self.input_text.clone(),
             reply_to: self.composer.reply_to.clone(),
             last_read: timeline.last_read.clone(),
-            viewport: timeline.anchor.clone(),
+            // With no archived row from the reading position on, all that
+            // followed it is gone after a restart: that is then the end.
+            viewport: timeline.anchor.clone().map(|mut anchor| {
+                anchor.at_bottom |= anchor.message.is_none();
+                anchor
+            }),
         }
     }
     pub(crate) fn restore_workspace_state(&mut self, state: super::workspace::WorkspaceViewState) {
