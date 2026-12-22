@@ -586,6 +586,9 @@ struct ArchiveJournal {
     name: String,
     digest: Sha256,
     previous: Vec<(String, String)>,
+    /// Holds an event the index does not. Its manifest is not saved from then
+    /// on, so that the next start replays it.
+    ahead: bool,
 }
 impl Write for ArchiveJournal {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -720,6 +723,9 @@ impl ArchiveJournal {
         file.flush()
             .and_then(|_| file.sync_data())
             .map_err(describe)?;
+        if self.ahead {
+            return Ok(());
+        }
         let mut sources = self.previous.clone();
         sources.push((
             self.name.clone(),
@@ -2403,6 +2409,9 @@ fn drain_redactions(
         match result {
             Ok(()) => applied.push((conversation, msgid)),
             Err(error) => {
+                if let Some(file) = journal.as_mut() {
+                    file.ahead = true;
+                }
                 // Keep failed controls available without holding the GUI-facing
                 // mutex during filesystem or SQLite work.
                 let mut outbox = client.pending_redactions.lock().unwrap();
@@ -2704,6 +2713,19 @@ impl Intake<'_> {
         })
     }
 
+    /// Project `journals` in order. Returns false if the app quit first.
+    fn replay(&mut self, db: &Connection, journals: &[PathBuf]) -> Result<bool, String> {
+        let client = self.client;
+        for path in journals {
+            // Looked at after every journal, however short: a launch leaves
+            // one each time, so there can be many.
+            if replay_journal(path, db, client, &mut || self.drain())?.is_none() || !self.drain()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Bring the index up to date with `journals`, then with what arrived in
     /// the meantime. Returns `None` if the app quit first.
     fn index(&mut self, root: &Path, journals: &[PathBuf]) -> Result<Option<Connection>, String> {
@@ -2743,11 +2765,8 @@ impl Intake<'_> {
         if previous.as_deref() != Some(journal_manifest(&sources)?.as_str()) {
             let projection = &mut db;
             self.while_draining(move || reset_projection(projection))?;
-            let client = self.client;
-            for path in journals {
-                if replay_journal(path, &db, client, &mut || self.drain())?.is_none() {
-                    return Ok(None);
-                }
+            if !self.replay(&db, journals)? {
+                return Ok(None);
             }
         }
         // Recorded while this session's journal counts as empty: a launch that
@@ -2830,6 +2849,7 @@ fn create_journal(root: &Path, dir: &Path) -> Result<ArchiveJournal, String> {
         name,
         digest: Sha256::new(),
         previous: Vec::new(),
+        ahead: false,
     })
 }
 
@@ -3714,6 +3734,7 @@ mod tests {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             digest: Sha256::new(),
             previous: Vec::new(),
+            ahead: false,
         };
         for event in events {
             journal.append(event).ok().unwrap();
@@ -3950,6 +3971,7 @@ mod tests {
                 .into_owned(),
             digest: Sha256::new(),
             previous: Vec::new(),
+            ahead: false,
         });
         // The obstruction is still there, so the same failure repeats.
         scrub_known_redactions(&db, &mut journal, &client).unwrap();
@@ -4616,6 +4638,98 @@ mod tests {
         assert!(old.len() == 1 && old[0].redacted);
         assert!(!contains(&journal_bytes(&root), "older history"));
         assert!(!contains(&index_bytes(&root), "older history"));
+    }
+
+    /// Every launch leaves a journal, most of them short: the queue must be
+    /// looked at between them too, not only within a long one.
+    #[test]
+    fn replaying_many_short_journals_keeps_up_with_the_queue() {
+        let root = Scratch::new();
+        let dir = root.0.join("archive");
+        private_dir(&dir).unwrap();
+        for index in 0..5 {
+            let mut journal = create_journal(&root.0, &dir).unwrap();
+            let row = record("#a", "short", &format!("m{index}"));
+            journal
+                .append(&JournalEvent::Upsert {
+                    record: Box::new(row),
+                })
+                .unwrap_or_else(|error| panic!("{}", error.message()));
+        }
+        let journals = journal_paths(&dir).unwrap();
+        let client = ArchiveClient::default();
+        client.redact(conversation("#a"), "m0".into());
+        client.stop.store(true, Ordering::SeqCst);
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let mut deferred = VecDeque::new();
+        let mut intake = Intake {
+            rx: &rx,
+            client: &client,
+            journal: create_journal(&root.0, &dir).unwrap(),
+            backlog: VecDeque::new(),
+            redactions: Vec::new(),
+            appended: false,
+            deferred: &mut deferred,
+        };
+        let finished = intake.replay(&test_db(), &journals).unwrap();
+        assert!(!finished, "quitting waited for every journal");
+        assert!(contains(&journal_bytes(&root), "\"event\":\"redact\""));
+    }
+
+    /// The manifest says that everything in the journals is in the index. It
+    /// must not say so after a redaction that was journaled failed to index,
+    /// or no later start would apply it.
+    #[test]
+    fn a_redaction_that_failed_to_index_is_replayed_at_the_next_start() {
+        let root = Scratch::new();
+        let dir = root.0.join("archive");
+        let db = open_projection(Some(&root.0)).unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail BEFORE INSERT ON tombstones WHEN NEW.msgid='bad'
+             BEGIN SELECT RAISE(ABORT,'disk full'); END",
+        )
+        .unwrap();
+        let client = ArchiveClient::default();
+        let mut journal = Some(create_journal(&root.0, &dir).unwrap());
+        // Pending redactions have no order: try until some were applied
+        // before the failing one.
+        for round in 0..100 {
+            for index in 0..4 {
+                let id = format!("m{round}-{index}");
+                let event = JournalEvent::Upsert {
+                    record: Box::new(record("#a", "regretted", &id)),
+                };
+                apply_event(event, &db, &mut journal, &client).unwrap();
+                client.redact(conversation("#a"), id);
+            }
+            client.redact(conversation("#a"), "bad".into());
+            let before = client.pending_redactions.lock().unwrap().len();
+            assert!(drain_redactions(&db, &mut journal, &client).is_err());
+            if client.pending_redactions.lock().unwrap().len() < before {
+                break;
+            }
+            assert!(round < 99, "the failing redaction always came first");
+        }
+        let sources: Vec<_> = journal_paths(&dir)
+            .unwrap()
+            .iter()
+            .map(|path| {
+                let digest = hash_journal(path, &mut || Ok(true)).unwrap().unwrap();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, digest)
+            })
+            .collect();
+        let saved: Option<String> = db
+            .query_row("SELECT digest FROM journal_manifest WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        assert_ne!(
+            saved,
+            Some(journal_manifest(&sources).unwrap()),
+            "the next start would replay nothing"
+        );
     }
 
     #[test]
@@ -5479,6 +5593,7 @@ mod tests {
             name: "framed.jsonl".into(),
             digest: Sha256::new(),
             previous: Vec::new(),
+            ahead: false,
         };
         let event = JournalEvent::Upsert {
             record: Box::new(record(
@@ -5770,6 +5885,7 @@ mod tests {
             name: "active.jsonl".into(),
             digest: Sha256::new(),
             previous: Vec::new(),
+            ahead: false,
         };
         assert!(journal.append(&upsert(&secret_row)).is_ok());
         assert!(journal.append(&upsert(&keep_row)).is_ok());
