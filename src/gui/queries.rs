@@ -83,6 +83,16 @@ impl Queries {
         self.next_id += 1;
     }
 
+    /// The query at `index` is being answered. Servers answer in order, so the
+    /// ones behind it are still coming, however long the line is; the ones
+    /// ahead were passed over and keep ageing.
+    fn answering(&mut self, index: usize) {
+        let now = Instant::now();
+        for query in self.pending.iter_mut().skip(index) {
+            query.touched = now;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn age(&mut self, by: Duration) {
         for query in &mut self.pending {
@@ -185,8 +195,8 @@ impl Session {
 
     /// Print one row of a listing, up to the cap.
     fn print_row(&mut self, index: usize, text: &str) {
+        self.queries.answering(index);
         let query = &mut self.queries.pending[index];
-        query.touched = Instant::now();
         let Some(asked) = &mut query.asked else {
             return;
         };
@@ -201,6 +211,7 @@ impl Session {
 
     /// Retire a listing and close it with its summary.
     fn finish_query(&mut self, index: usize, summary: &str) -> bool {
+        self.queries.answering(index);
         let Some(asked) = self.queries.pending.remove(index).and_then(|q| q.asked) else {
             return false;
         };
@@ -235,8 +246,12 @@ impl Session {
             RPL_WHOREPLY | RPL_WHOSPCRPL => {
                 // Our own WHOX requests are recognised by their token.
                 if num == RPL_WHOSPCRPL
-                    && self.pending_whox.iter().any(|(token, _)| token == subject)
+                    && let Some((_, channel)) =
+                        self.pending_whox.iter().find(|(token, _)| token == subject)
                 {
+                    if let Some(index) = self.pending_query(Kind::Who, channel) {
+                        self.queries.answering(index);
+                    }
                     return false;
                 }
                 let Some(index) = self
@@ -264,7 +279,13 @@ impl Session {
                     .pending
                     .iter()
                     .position(|q| who(q) && self.identifiers_equal(&q.target, subject))
-                    .or_else(|| self.queries.pending.iter().position(who));
+                    // A mask may be spelled differently in the reply; a
+                    // channel is not, so that end belongs to no query here.
+                    .or_else(|| {
+                        (!self.is_channel_name(subject))
+                            .then(|| self.queries.pending.iter().position(who))
+                            .flatten()
+                    });
                 let Some(index) = index else {
                     return false;
                 };
@@ -316,9 +337,9 @@ impl Session {
                 let Some(index) = self.pending_query(Kind::Topic, subject) else {
                     return false;
                 };
+                self.queries.answering(index);
                 let query = &mut self.queries.pending[index];
                 query.answered = true;
-                query.touched = Instant::now();
                 let window = query.asked.as_ref().map(|asked| asked.window);
                 if num == RPL_NOTOPIC {
                     self.queries.pending.remove(index);
@@ -367,9 +388,9 @@ impl Session {
                         && support.identifiers_equal(&q.target, subject))
                 });
                 if let Some(index) = self.pending_query(Kind::Mode, subject) {
+                    self.queries.answering(index);
                     let query = &mut self.queries.pending[index];
                     query.answered = true;
-                    query.touched = Instant::now();
                     if let Some(window) = query.asked.as_ref().map(|asked| asked.window) {
                         self.print_reply(window, &format!("Modes for {subject}: {}", rest(2)));
                     }
@@ -680,6 +701,57 @@ mod tests {
         session.send_command(IrcCommand::Mode("#away".into(), None, vec![]));
         feed(&mut session, ":s 324 me #away +secret");
         assert!(!has(&status(&session), "+secret"));
+    }
+
+    /// A throttled server can take minutes over the queries of a large
+    /// auto-join; a typed query waits behind them.
+    #[test]
+    fn a_query_outlasts_a_slow_backlog_and_gets_its_own_reply() {
+        for whox in [false, true] {
+            let (mut session, _rx) = session();
+            session.network_support.whox = whox;
+            for channel in ["#one", "#two", "#three"] {
+                join(&mut session, channel);
+                feed(&mut session, &format!(":s 366 me {channel} :End"));
+            }
+            session.current_conversation = None;
+            session.process_command("/who bob");
+            let step = REPLY_TIMEOUT * 2 / 3;
+            for channel in ["#one", "#two", "#three"] {
+                session.queries.age(step);
+                let row = match session.pending_whox.front() {
+                    Some((token, _)) => format!(":s 354 me {token} {channel} u h.auto x H 0 :X"),
+                    None => format!(":s 352 me {channel} u h.auto s x H :0 X"),
+                };
+                feed(&mut session, &row);
+                session.queries.age(step);
+                feed(&mut session, &format!(":s 315 me {channel} :End"));
+            }
+            assert!(session.pending_whox.is_empty());
+            let lines = status(&session);
+            assert!(
+                !has(&lines, "h.auto") && !has(&lines, "End of WHO"),
+                "{lines:?}"
+            );
+            feed(&mut session, ":s 352 me * u h.typed s bob H :0 B");
+            feed(&mut session, ":s 315 me bob :End");
+            let lines = status(&session);
+            assert!(has(&lines, "h.typed"), "whox {whox}: {lines:?}");
+            assert!(has(&lines, "End of WHO for bob: 1 matches"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_channels_who_does_not_close_another_query() {
+        let (mut session, _rx) = session();
+        session.current_conversation = None;
+        session.process_command("/who bob");
+        feed(&mut session, ":s 315 me #room :End");
+        assert!(!has(&status(&session), "End of WHO"));
+        feed(&mut session, ":s 352 me * u h.typed s bob H :0 B");
+        // A mask may come back spelled differently.
+        feed(&mut session, ":s 315 me bob!*@* :End");
+        assert!(has(&status(&session), "End of WHO for bob!*@*: 1 matches"));
     }
 
     #[test]
