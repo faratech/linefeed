@@ -117,6 +117,7 @@ src/
 │   ├── mod.rs           # Session: protocol state, message routing, numeric handlers, conversation selection
 │   ├── connection.rs    # Private connection phases, worker/transport ownership, cancellation and reconnect
 │   ├── auth_history.rs  # Defer automatic history until configured services login is confirmed
+│   ├── queries.rs       # Print replies to typed WHO/NAMES/TOPIC/MODE queries; automatic ones stay silent
 │   ├── conversations.rs # Stable process-local ConversationIds, target-name indexes and collision merges
 │   ├── windows.rs       # WindowManager: placement, tile/cascade, layout.json
 │   ├── snap.rs          # Snap layouts: window captions, layout flyout/bar, edge snaps, Snap Assist

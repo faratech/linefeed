@@ -240,9 +240,7 @@ impl Session {
         let mut connect_requested = false;
         let preset = NETWORK_PRESETS
             .iter()
-            .find(|(_, host, port, tls)| {
-                self.server_host == *host && self.server_port == *port && self.use_tls == *tls
-            })
+            .find(|(_, host, port, tls)| self.form_is_endpoint(host, port, *tls))
             .map_or("Custom server", |preset| preset.0);
         form_row(ui, "Network", |ui| {
             egui::ComboBox::from_id_salt("network_presets")
@@ -251,7 +249,7 @@ impl Session {
                 .show_ui(ui, |ui| {
                     for &(name, host, port, tls) in NETWORK_PRESETS {
                         if ui.selectable_label(preset == name, name).clicked() {
-                            self.apply_unprofiled_endpoint(host, port, tls);
+                            self.select_network_preset(host, port, tls);
                         }
                     }
                 })
@@ -487,6 +485,22 @@ impl Session {
             .show(ui, |ui| connect_requested |= self.draw_bouncer_editor(ui));
         self.draw_upload_settings(ui);
         connect_requested
+    }
+
+    /// Whether the form already names this endpoint.
+    fn form_is_endpoint(&self, host: &str, port: &str, tls: bool) -> bool {
+        self.server_host.trim().eq_ignore_ascii_case(host)
+            && self.server_port.trim() == port
+            && self.use_tls == tls
+    }
+
+    /// Choosing an entry of the preset list. The entry the list already shows
+    /// changes nothing: picking it is how a dropdown gets closed, and clearing
+    /// the credentials then would lose them for the same server (#432).
+    fn select_network_preset(&mut self, host: &str, port: &str, tls: bool) {
+        if !self.form_is_endpoint(host, port, tls) {
+            self.apply_unprofiled_endpoint(host, port, tls);
+        }
     }
 
     /// Replace only the favorite the form was explicitly loaded from, keeping
@@ -2040,6 +2054,37 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reselecting_the_current_preset_keeps_credentials() {
+        let mut session = Session::with_settings(Settings {
+            logging_enabled: false,
+            ..Settings::default()
+        });
+        session.server_host = "IRC.Libera.Chat".into();
+        session.server_port = "6697".into();
+        session.use_tls = true;
+        session.password = "secret".into();
+        session.auto_join_channels = "#rust".into();
+        session.form_profile = Some("mine".into());
+        session.select_network_preset("irc.libera.chat", "6697", true);
+        assert_eq!(session.password, "secret");
+        assert_eq!(session.auto_join_channels, "#rust");
+        assert_eq!(session.form_profile.as_deref(), Some("mine"));
+
+        // Another endpoint never receives them, even on the same host.
+        for (port, tls) in [("7000", true), ("6697", false)] {
+            session.server_port = port.into();
+            session.use_tls = tls;
+            session.password = "secret".into();
+            session.select_network_preset("irc.libera.chat", "6697", true);
+            assert!(session.password.is_empty(), "{port} {tls}");
+        }
+        session.password = "secret".into();
+        session.select_network_preset("irc.oftc.net", "6697", true);
+        assert!(session.password.is_empty());
+        assert_eq!(session.server_host, "irc.oftc.net");
+    }
 
     #[test]
     fn channel_list_refresh_mirrors_list_elist_logic() {

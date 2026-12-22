@@ -51,6 +51,7 @@ pub(crate) struct CommandPlan {
     pub sensitive: bool,
     pub aliased: bool,
 }
+#[derive(Clone, Copy)]
 struct ExpansionContext<'a> {
     scope: &'a str,
     target: Option<&'a str>,
@@ -198,7 +199,8 @@ impl AutomationConfig {
             })
     }
     fn expand(&self, input: &str, context: &ExpansionContext<'_>) -> Result<CommandPlan, String> {
-        if self.unavailable && !reserved(command_word(input).0) {
+        // "//text" is the escaped slash: it names no command or alias (#442).
+        if self.unavailable && !input.starts_with("//") && !reserved(command_word(input).0) {
             return Err("Automation configuration is unavailable; repair it in Settings before running custom commands".into());
         }
         let mut plan = CommandPlan {
@@ -276,9 +278,71 @@ impl AutomationConfig {
                 validate_expanded_step(&step)?;
             }
             plan.sensitive |= sensitive_line(&step, context.target);
+            let (command, stored) = command_word(&step);
+            if command.eq_ignore_ascii_case("PERFORM") {
+                plan.sensitive |= self.stored_lines_are_sensitive(stored, context, stack);
+            }
             plan.steps.push(step);
         }
         Ok(())
+    }
+    /// Whether the text of a `/perform` argument or a stored auto-perform
+    /// line holds a secret. It runs as a command with or without its slash
+    /// (`expand_auto_perform`), so aliases in it are expanded either way, and
+    /// anything that cannot be expanded counts as secret (#431).
+    fn stored_lines_are_sensitive(
+        &self,
+        stored: &str,
+        context: &ExpansionContext<'_>,
+        stack: &[String],
+    ) -> bool {
+        if stored.trim().eq_ignore_ascii_case("clear") {
+            return false;
+        }
+        // The line runs at connect in whatever tab is then current, which may
+        // be a services one.
+        let at_connect = ExpansionContext {
+            target: Some("NickServ"),
+            ..*context
+        };
+        stored.split(['\r', '\n']).any(|line| {
+            let mut line = line.trim().trim_start_matches('/');
+            // Peeled in a loop: a long run of "perform" must not recurse.
+            while let (word, rest) = command_word(line)
+                && word.eq_ignore_ascii_case("PERFORM")
+            {
+                line = rest;
+            }
+            if line.is_empty() {
+                return false;
+            }
+            if self.unavailable && !reserved(command_word(line).0) {
+                return true;
+            }
+            let mut plan = CommandPlan {
+                steps: Vec::new(),
+                sensitive: false,
+                aliased: false,
+            };
+            // The caller's alias stack is kept so that an alias which stores
+            // itself ends in the recursion error instead of looping.
+            self.expand_step(
+                &format!("/{line}"),
+                &at_connect,
+                &mut stack.to_vec(),
+                &mut plan,
+            )
+            .is_err()
+                || plan.sensitive
+                // An alias scoped to another network is not expanded here, so
+                // what its arguments mean there is unknown.
+                || plan.steps.iter().any(|step| {
+                    let word = command_word(step).0;
+                    self.aliases
+                        .iter()
+                        .any(|alias| alias.scope.is_some() && alias.name.eq_ignore_ascii_case(word))
+                })
+        })
     }
 }
 fn sensitive_line(line: &str, target: Option<&str>) -> bool {
@@ -447,6 +511,15 @@ impl Session {
             },
         )
     }
+    /// Whether the text behind a doubled slash looks like a mistyped
+    /// credential command. With no usable aliases only the built-in shapes can
+    /// be recognised, and every other word must still go out (#442).
+    pub(super) fn escaped_text_is_sensitive(&self, text: &str) -> bool {
+        if self.automation.unavailable && !reserved(command_word(text).0) {
+            return super::commands::command_line_contains_credentials(text);
+        }
+        self.draft_is_sensitive(text)
+    }
     pub(crate) fn draft_is_sensitive(&self, input: &str) -> bool {
         self.draft_is_sensitive_for(self.current_target_name(), input)
     }
@@ -467,19 +540,20 @@ impl Session {
         {
             return true;
         }
-        let command_line = input.strip_prefix('/').unwrap_or(input);
-        if let Some((word, args)) = command_line.split_once(char::is_whitespace) {
-            let args = args.trim_start();
-            if word.eq_ignore_ascii_case("PERFORM")
-                && !args.is_empty()
-                && !args.eq_ignore_ascii_case("clear")
-                && self.draft_is_sensitive_for(target, args)
-            {
-                return true;
-            }
-        }
         self.command_plan_for_target(input, target)
             .map_or(true, |plan| plan.sensitive)
+    }
+    /// Whether a stored auto-perform line must not be shown (#431).
+    pub(super) fn perform_line_is_sensitive(&self, line: &str) -> bool {
+        self.automation.stored_lines_are_sensitive(
+            line,
+            &ExpansionContext {
+                scope: &self.automation_scope(),
+                target: self.current_target_name(),
+                nick: &self.my_nick,
+            },
+            &[],
+        )
     }
     pub(crate) fn draft_for_owner_is_sensitive(
         &self,
@@ -516,15 +590,21 @@ impl Session {
             );
             return;
         }
+        // With nothing queued ahead, the first step runs as part of the
+        // user's own command.
+        let direct = self.macro_jobs.is_empty();
         self.macro_jobs.push_back(MacroJob {
             generation: self.connection.generation(),
             conversation: self.current_conversation,
             target: self.current_target_name().map(str::to_owned),
             steps: plan.steps.into(),
         });
-        self.run_macro_jobs(Instant::now());
+        self.run_macro_step(Instant::now(), direct);
     }
     pub(crate) fn run_macro_jobs(&mut self, now: Instant) {
+        self.run_macro_step(now, false);
+    }
+    fn run_macro_step(&mut self, now: Instant, direct: bool) {
         if now < self.next_macro_at {
             return;
         }
@@ -549,7 +629,9 @@ impl Session {
         self.current_conversation = job.conversation;
         self.automation_send_failed = false;
         self.process_builtin_command(&step);
-        if before.is_none_or(|id| self.target_name(id).is_some()) {
+        // A step the user just triggered may move to another conversation
+        // (/query); a delayed one must not take the selection (#454).
+        if !direct && before.is_none_or(|id| self.target_name(id).is_some()) {
             self.current_conversation = before;
         }
         self.next_macro_at = now + MACRO_INTERVAL;
@@ -1149,6 +1231,136 @@ mod tests {
             rx.try_recv().unwrap(),
             IrcCommand::Raw("PING :chosen.example".into())
         );
+    }
+
+    #[test]
+    fn stored_perform_lines_hide_passwords_given_to_aliases() {
+        let mut scoped = alias("vault", &["/ns identify $1"]);
+        scoped.scope = Some("elsewhere".into());
+        let (mut session, _rx) = session(config(vec![
+            alias("myid", &["/ns identify $1"]),
+            alias("outer", &["/echo hi", "myid $1"]),
+            alias("remember", &["perform $*"]),
+            alias("stash", &["/perform myid $1"]),
+            alias("again", &["/perform again"]),
+            alias("greet", &["/msg $1 hello"]),
+            alias("login", &["/msg $target identify $1"]),
+            scoped,
+        ]));
+        for input in [
+            "/perform myid hunter2",
+            "/PERFORM   MyID    hunter2",
+            "/perform outer hunter2",
+            "/remember myid hunter2",
+            "/stash hunter2",
+            "/perform stash hunter2",
+            "/perform perform myid hunter2",
+            "/perform //myid hunter2",
+            "/perform echo one\nmyid hunter2",
+            // The service may be the tab the line runs in at connect.
+            "/perform login hunter2",
+            // Scoped to another network: what it runs there is unknown here.
+            "/perform vault hunter2",
+            // Expansion fails, so what the line would run is unknown.
+            "/perform myid",
+            "/perform again",
+        ] {
+            assert!(session.draft_is_sensitive(input), "{input}");
+        }
+        for input in [
+            "/perform join #rust",
+            "/perform mode $nick +x",
+            "/perform echo identify yourself",
+            "/perform greet bob",
+            "/remember join #rust",
+            "/perform clear",
+            "/perform",
+        ] {
+            assert!(!session.draft_is_sensitive(input), "{input}");
+        }
+
+        session.input_text = "/perform myid hunter2".into();
+        session.auto_perform.clear();
+        session.process_input();
+        assert!(session.command_history.is_empty());
+
+        session.auto_perform = "myid hunter2\nOUTER hunter3\njoin #rust".into();
+        session.server_messages.clear();
+        session.process_command("/perform");
+        let shown: Vec<_> = session
+            .server_messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        assert!(
+            !shown.iter().any(|line| line.contains("hunter")),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|line| line.contains("join #rust")));
+        assert!(session.server_messages.iter().all(|message| message.no_log));
+    }
+
+    #[test]
+    fn escaped_slash_is_sent_while_automation_is_unavailable() {
+        let (mut session, mut rx) = session(AutomationConfig {
+            unavailable: true,
+            ..AutomationConfig::default()
+        });
+        session.active_session = Some(session.session_from_form().unwrap());
+        let id = session.ensure_target("#room");
+        session.conversation_channel_mut(id).unwrap().joined = true;
+        session.current_conversation = Some(id);
+        session.input_text = "//shrug".into();
+        session.process_input();
+        let shown: Vec<_> = session
+            .conversation_channel(id)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        let sent = rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("not sent: {shown:?}"));
+        let sent = super::super::flatten_test_commands(sent);
+        assert_eq!(sent, [IrcCommand::Privmsg("#room".into(), "/shrug".into())]);
+        // A mistyped credential command still does not go out as chat.
+        session.input_text = "//ns identify hunter2".into();
+        session.process_input();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_typed_multi_step_alias_keeps_the_query_it_opens() {
+        let (mut session, _rx) = session(config(vec![
+            alias("hi", &["/query $1", "/msg $1 hello"]),
+            alias("later", &["/echo one", "/query $1"]),
+        ]));
+        let room = session.ensure_target("#room");
+        session.current_conversation = Some(room);
+        session.process_command("/hi bob");
+        assert_eq!(session.current_target_name(), Some("bob"));
+
+        let drain = |session: &mut Session| {
+            for round in 1..6 {
+                session.run_macro_jobs(Instant::now() + MACRO_INTERVAL * 2 * round);
+            }
+        };
+        drain(&mut session);
+
+        // A step that runs later must not take the selection.
+        session.current_conversation = Some(room);
+        session.next_macro_at = Instant::now();
+        session.process_command("/later carol");
+        drain(&mut session);
+        assert!(session.id_for_target("carol").is_some());
+        assert_eq!(session.current_conversation, Some(room));
+
+        // Nor may a first step held back by the throttle.
+        session.next_macro_at = Instant::now() + MACRO_INTERVAL;
+        session.process_command("/hi dave");
+        drain(&mut session);
+        assert_eq!(session.current_conversation, Some(room));
     }
 
     #[test]

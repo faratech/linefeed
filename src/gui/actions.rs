@@ -262,12 +262,15 @@ impl super::App {
             }
             ActionId::RunAlias { id } => {
                 if let Some(window) = self.windows.get_mut(&key) {
-                    super::app::with_window_view(
+                    let (changed_to, ()) = super::app::with_window_view(
                         &mut self.sessions[index],
                         &mut window.view,
                         &key.conversation,
                         |session| session.run_alias_id(&id),
                     );
+                    if let Some(target) = changed_to {
+                        self.user_activate(super::windows::WindowKey::new(key.conn, target));
+                    }
                 }
             }
             formatting => self.apply_format_action(key, formatting),
