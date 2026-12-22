@@ -457,3 +457,30 @@ fn reactions_still_wait_for_their_message_after_many_that_never_came() {
     assert_eq!(reactions.len(), 1, "the newest early reaction was dropped");
     assert_eq!(reactions[0].actors, ["alice"]);
 }
+
+#[test]
+fn a_longer_timestamp_than_the_newest_rows_does_not_reach_the_nick() {
+    let mut app = session();
+    let row = |time: &str, sender: &str| {
+        let mut row = said(sender, "text");
+        row.timestamp = format!("[{time}]");
+        row
+    };
+    open(
+        &mut app,
+        vec![
+            row("12-20 23:59", "a_rather_long_nickname"),
+            row("09:15", "newer"),
+        ],
+    );
+    let ctx = egui::Context::default();
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+    let time = rect_of(&shown, "12-20 23:59");
+    let nick = rect_of(&shown, "a_rather");
+    assert!(
+        time.right() <= nick.left(),
+        "time ends at {}, nick starts at {}",
+        time.right(),
+        nick.left()
+    );
+}

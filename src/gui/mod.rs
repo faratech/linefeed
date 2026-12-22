@@ -4390,7 +4390,11 @@ fn draw_new_messages_marker(ui: &mut egui::Ui, palette: &theme::Palette) {
 /// How wide a time column must be for this message's timestamp format,
 /// whatever its digits.
 pub(crate) fn time_width_of(ui: &egui::Ui, sample: &ChatMessage) -> f32 {
-    let time = row_time(sample);
+    time_text_width(ui, row_time(sample))
+}
+
+/// The width of a time column that fits `time` with any digits.
+fn time_text_width(ui: &egui::Ui, time: &str) -> f32 {
     if time.is_empty() {
         return 0.0;
     }
@@ -9187,7 +9191,14 @@ impl Session {
         if self.timestamp_format == "off" {
             return 0.0;
         }
-        msgs.back().map_or(0.0, |sample| time_width_of(ui, sample))
+        let newest = msgs.back().map_or("", row_time);
+        let timeline = self.timeline.borrow();
+        let widest = if timeline.widest_time.len() > newest.len() {
+            &timeline.widest_time
+        } else {
+            newest
+        };
+        time_text_width(ui, widest)
     }
 
     /// Draw the active view's message scrollback, virtualized: only the rows
@@ -9272,6 +9283,7 @@ impl Session {
         let mut now_held = Vec::new();
         // How far the rows on screen moved within the content since last time.
         let mut shift = None;
+        let mut widest_time = "";
         let mut scroll_area = ScrollArea::vertical();
         if let Some(offset) = pending_offset {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
@@ -9364,6 +9376,9 @@ impl Session {
                         );
                     }
                     let bottom = y + height;
+                    if row_time(msg).len() > widest_time.len() {
+                        widest_time = row_time(msg);
+                    }
                     if shift.is_none()
                         && let Some((_, top, tall)) =
                             held.iter().find(|(key, ..)| *key == msg.message_key)
@@ -9564,6 +9579,14 @@ impl Session {
                     || scroll_interaction)
             {
                 timeline.restore_pending = false;
+            }
+        }
+        if self.timeline.borrow().widest_time != widest_time {
+            let changes_column = self.timestamp_format != "off";
+            self.timeline.borrow_mut().widest_time = widest_time.to_owned();
+            // The column was sized before the rows were looked at (#453).
+            if changes_column {
+                ui.ctx().request_discard("the time column changed width");
             }
         }
         if let Some(offset) = correction {
