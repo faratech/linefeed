@@ -483,7 +483,11 @@ impl App {
     pub fn start(&mut self, snapshot: Option<UpdateSession>) {
         if let Some(snapshot) = snapshot {
             self.restore_update_session(snapshot);
-            self.workspace.restored = None;
+            if let Some(workspace) = self.workspace.restored.take()
+                && self.settings.resume_workspace
+            {
+                self.restore_workspace_views(workspace);
+            }
         } else if self.settings.resume_workspace
             && let Some(snapshot) = self.workspace.restored.take()
         {
@@ -3844,37 +3848,8 @@ impl App {
             session.restore_update_session(entry.state);
             session.input_text.clear();
             let conn = session.id;
-            for mut view in entry.views {
-                let target = match view.target {
-                    Some(target) => match session.id_for_target(&target) {
-                        Some(id) => Some(id),
-                        None => continue,
-                    },
-                    None => None,
-                };
-                let anchor =
-                    view.state
-                        .viewport
-                        .as_ref()
-                        .filter(|anchor| !anchor.at_bottom && anchor.message.is_some())
-                        .cloned()
-                        .or_else(|| {
-                            view.state.last_read.clone().map(|message| {
-                                super::identity::ScrollAnchor {
-                                    message: Some(message),
-                                    fraction: 0.0,
-                                    at_bottom: true,
-                                }
-                            })
-                        });
-                if let Some(anchor) = anchor {
-                    if view.state.viewport.is_none() {
-                        view.state.viewport = Some(anchor.clone());
-                    }
-                    hydrate.push((WindowKey::new(conn, target), anchor));
-                }
-                self.pending_workspace_views
-                    .push((conn, target, view.state));
+            for view in entry.views {
+                self.queue_workspace_view(index, conn, view, &mut hydrate);
             }
         }
         if let Some(session) = self.sessions.get(active) {
@@ -3882,6 +3857,85 @@ impl App {
                 Some(WindowKey::new(session.id, session.current_conversation));
         }
         self.restore_activity(activity);
+        for (key, anchor) in hydrate {
+            self.queue_workspace_restore(key, anchor);
+        }
+    }
+
+    /// Queue one saved view for the window of its conversation in session
+    /// `index`, if that conversation is still open there.
+    fn queue_workspace_view(
+        &mut self,
+        index: usize,
+        conn: ConnId,
+        mut view: super::workspace::WorkspaceView,
+        hydrate: &mut Vec<(WindowKey, super::identity::ScrollAnchor)>,
+    ) {
+        let target = match view.target {
+            Some(target) => match self.sessions[index].id_for_target(&target) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        let anchor = view
+            .state
+            .viewport
+            .as_ref()
+            .filter(|anchor| !anchor.at_bottom && anchor.message.is_some())
+            .cloned()
+            .or_else(|| {
+                view.state
+                    .last_read
+                    .clone()
+                    .map(|message| super::identity::ScrollAnchor {
+                        message: Some(message),
+                        fraction: 0.0,
+                        at_bottom: true,
+                    })
+            });
+        if let Some(anchor) = anchor {
+            if view.state.viewport.is_none() {
+                view.state.viewport = Some(anchor.clone());
+            }
+            hydrate.push((WindowKey::new(conn, target), anchor));
+        }
+        self.pending_workspace_views
+            .push((conn, target, view.state));
+    }
+
+    /// After an update restart the update snapshot has already brought back
+    /// the sessions, tabs, drafts and connections. Take from the saved
+    /// workspace only what it lacks: Activity, reply targets and reading
+    /// positions (#444). Nothing else is read from it, so no conversation or
+    /// connection comes back and no credential is used.
+    fn restore_workspace_views(&mut self, snapshot: super::workspace::WorkspaceSnapshot) {
+        let mut hydrate = Vec::new();
+        let mut unmatched: Vec<usize> = (0..self.sessions.len()).collect();
+        for entry in snapshot.sessions {
+            let Some(position) = unmatched.iter().position(|&index| {
+                self.sessions[index].logical_network_key().as_ref() == Some(&entry.expected_network)
+            }) else {
+                continue;
+            };
+            let index = unmatched.remove(position);
+            let conn = self.sessions[index].id;
+            for mut view in entry.views {
+                let target = view
+                    .target
+                    .as_deref()
+                    .and_then(|target| self.sessions[index].id_for_target(target));
+                // The update snapshot's draft is the newer one.
+                view.state.draft = self
+                    .pending_inputs
+                    .iter()
+                    .find(|(owner, id, _)| *owner == conn && *id == target)
+                    .map(|(_, _, draft)| draft.clone())
+                    .unwrap_or_default();
+                self.queue_workspace_view(index, conn, view, &mut hydrate);
+            }
+        }
+        self.restore_activity(snapshot.activity);
         for (key, anchor) in hydrate {
             self.queue_workspace_restore(key, anchor);
         }
@@ -6912,9 +6966,11 @@ mod tests {
             ("Activity", egui::Id::unique("linefeed_activity"), |app| {
                 app.toggle_activity(None)
             }),
-            ("History search", egui::Id::unique(Some("History search")), |app| {
-                app.search.open = true
-            }),
+            (
+                "History search",
+                egui::Id::unique(Some("History search")),
+                |app| app.search.open = true,
+            ),
             (
                 "Historical context",
                 egui::Id::unique(Some("Historical context")),
@@ -7066,9 +7122,7 @@ mod tests {
         // dialog drawn before the session's events are processed.
         for (index, nick) in [(0, "mallory"), (1, "trudy")] {
             app.sessions[index].process_command(&format!("/ignore {nick}"));
-            let mut output = ctx.run_ui(Default::default(), |ui| {
-                app.show_global_dialogs(ui.ctx())
-            });
+            let mut output = ctx.run_ui(Default::default(), |ui| app.show_global_dialogs(ui.ctx()));
             output.textures_delta.clear();
             app.process_events();
         }
@@ -7080,11 +7134,75 @@ mod tests {
         // The Channel List saves its minimum when it closes; an idle Settings
         // window must not put it back while it is being edited.
         app.sessions[1].list_min_users = 25;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            app.show_global_dialogs(ui.ctx())
-        });
+        let mut output = ctx.run_ui(Default::default(), |ui| app.show_global_dialogs(ui.ctx()));
         output.textures_delta.clear();
         assert_eq!(app.sessions[1].list_min_users, 25);
+    }
+
+    #[test]
+    fn an_update_restart_keeps_activity_reply_targets_and_reading_positions() {
+        let (mut original, _rx_a, _rx_b) = two_networks();
+        original.settings.resume_workspace = true;
+        for line in 0..80 {
+            feed(
+                &mut original,
+                0,
+                &format!(":bob!u@h PRIVMSG #rust :old {line}"),
+            );
+        }
+        feed(&mut original, 0, ":me!u@h JOIN #closed");
+        feed(&mut original, 0, ":bob!u@h PRIVMSG #rust :me: look");
+        original.process_events();
+        original.sync_windows();
+        let conn = original.sessions[0].id;
+        let rust = target_key(&original, conn, "#rust");
+        let message = original.sessions[0]
+            .conversation_channel(rust.conversation.unwrap())
+            .unwrap()
+            .messages
+            .iter()
+            .nth(10)
+            .unwrap()
+            .clone();
+        let reference = original.sessions[0].live_message_reference("#rust", &message);
+        {
+            let view = &mut original.windows.get_mut(&rust).unwrap().view;
+            view.input_text = "half written".into();
+            view.composer.reply_to = Some(reference.clone());
+            let timeline = view.timeline.get_mut();
+            timeline.last_read = Some(reference.clone());
+            timeline.anchor = Some(super::super::identity::ScrollAnchor {
+                message: Some(reference.clone()),
+                fraction: 0.0,
+                at_bottom: false,
+            });
+        }
+        let workspace = original.capture_workspace();
+        // Closed and disconnected after the checkpoint: the update snapshot
+        // is the authority on both.
+        original.sessions[0].close_tab("#closed");
+        feed(&mut original, 0, ":me!u@h PART #closed");
+        original.sync_windows();
+        original.sessions[1].request_manual_disconnect(None);
+        let update = original.update_session();
+
+        let mut app = App::with_settings(original.settings.clone(), LayoutFile::default());
+        app.workspace.restored = Some(workspace);
+        app.start(Some(update));
+        app.sync_windows();
+        app.checkpoint_workspace();
+
+        assert_eq!(app.sessions.len(), 2);
+        assert!(!app.sessions[1].is_connecting() && !app.sessions[1].awaiting_reconnect());
+        assert!(app.sessions[0].id_for_target("#closed").is_none());
+        assert_eq!(app.activity.items.len(), 1);
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        let view = &app.windows.get(&rust).unwrap().view;
+        assert_eq!(view.input_text, "half written");
+        assert_eq!(view.composer.reply_to.as_ref(), Some(&reference));
+        let timeline = view.timeline.borrow();
+        assert_eq!(timeline.last_read.as_ref(), Some(&reference));
+        assert!(timeline.anchor.as_ref().is_some_and(|a| !a.at_bottom));
     }
 
     #[test]
