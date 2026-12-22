@@ -269,10 +269,22 @@ fn find_tray_window() -> Option<HWND> {
 /// Send a message to an existing instance to show its window
 /// This is used when a second instance detects the first is already running
 pub fn activate_existing_instance() {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SendMessageW};
 
     if let Some(hwnd) = find_tray_window() {
         unsafe {
+            // Windows lets a background process only flash its taskbar button.
+            // This process was just launched by the user, so it may take the
+            // foreground and can pass that on to the running instance, which
+            // then raises its window (#456). The send is synchronous, so no
+            // input can revoke the grant before it is used.
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0
+                && let Err(error) = AllowSetForegroundWindow(pid)
+            {
+                tracing::debug!("Could not pass on foreground rights: {error}");
+            }
             // Send our custom show message
             SendMessageW(hwnd, WM_SHOW_WINDOW, Some(WPARAM(0)), Some(LPARAM(0)));
         }
