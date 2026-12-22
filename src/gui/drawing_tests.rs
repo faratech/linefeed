@@ -28,6 +28,15 @@ fn said(sender: &str, text: &str) -> ChatMessage {
 }
 
 fn frame(app: &mut Session, ctx: &egui::Context, width: f32) -> ScrollbackStats {
+    frame_with(app, ctx, width, Vec::new())
+}
+
+fn frame_with(
+    app: &mut Session,
+    ctx: &egui::Context,
+    width: f32,
+    events: Vec<egui::Event>,
+) -> ScrollbackStats {
     let mut stats = None;
     ctx.run_ui(
         egui::RawInput {
@@ -35,6 +44,7 @@ fn frame(app: &mut Session, ctx: &egui::Context, width: f32) -> ScrollbackStats 
                 egui::Pos2::ZERO,
                 egui::vec2(width, 600.0),
             )),
+            events,
             ..Default::default()
         },
         |ui| {
@@ -168,4 +178,124 @@ fn a_width_change_measures_only_the_rows_it_could_rewrap() {
     frame(&mut app, &ctx, 1100.0);
     let stats = frame(&mut app, &ctx, 1090.0);
     assert!(stats.measured <= 20, "{} of 200 measured", stats.measured);
+}
+
+fn chatter(range: std::ops::Range<usize>) -> Vec<ChatMessage> {
+    range
+        .map(|i| {
+            let text = if i % 4 == 0 {
+                format!("line {i} {}", "that has to wrap when narrow ".repeat(6))
+            } else {
+                format!("line {i}")
+            };
+            said("alice", &text)
+        })
+        .collect()
+}
+
+/// Scroll to the middle of the history and let it settle.
+fn scrolled_up(app: &mut Session, ctx: &egui::Context) -> (String, f32) {
+    frame(app, ctx, 900.0);
+    {
+        let mut timeline = app.timeline.borrow_mut();
+        timeline.pending_offset = Some(timeline.max_offset / 2.0);
+        timeline.anchor.get_or_insert_default().at_bottom = false;
+    }
+    frame(app, ctx, 900.0);
+    frame(app, ctx, 900.0);
+    reading(app)
+}
+
+/// The first row on screen and how far into it the view starts, in points.
+fn reading(app: &Session) -> (String, f32) {
+    let timeline = app.timeline.borrow();
+    let (key, top, _) = timeline.held.first().expect("rows are on screen").clone();
+    (key, timeline.scroll_offset - top)
+}
+
+fn channel(app: &mut Session) -> &mut Channel {
+    app.conversations.get_mut("#chan").unwrap()
+}
+
+fn assert_held(app: &Session, before: &(String, f32), what: &str) {
+    let after = reading(app);
+    assert_eq!(after.0, before.0, "{what}: another row is at the top");
+    assert!(
+        (after.1 - before.1).abs() <= 1.0,
+        "{what}: the row moved from {} to {}",
+        before.1,
+        after.1
+    );
+}
+
+#[test]
+fn the_reading_position_holds_while_rows_above_it_change() {
+    let mut app = session();
+    open(&mut app, chatter(0..300));
+    let ctx = egui::Context::default();
+    let before = scrolled_up(&mut app, &ctx);
+
+    for _ in 0..40 {
+        channel(&mut app).messages.pop_front();
+    }
+    frame(&mut app, &ctx, 900.0);
+    assert_held(&app, &before, "history trimmed");
+
+    for row in chatter(1000..1020).into_iter().rev() {
+        channel(&mut app).messages.push_front(row);
+    }
+    frame(&mut app, &ctx, 900.0);
+    assert_held(&app, &before, "older history loaded");
+
+    let newer = chatter(2000..2020);
+    for row in newer {
+        channel(&mut app).messages.push_back(row);
+    }
+    frame(&mut app, &ctx, 900.0);
+    assert_held(&app, &before, "new messages");
+
+    // Rows above rewrap when the window narrows; the top row is a short one
+    // or keeps the same share of itself above the view.
+    let (key, _) = before.clone();
+    for width in [700.0, 600.0, 900.0] {
+        frame(&mut app, &ctx, width);
+        assert_eq!(reading(&app).0, key, "resized to {width}");
+    }
+}
+
+#[test]
+fn holding_the_position_does_not_swallow_scrolling() {
+    let mut app = session();
+    open(&mut app, chatter(0..300));
+    let ctx = egui::Context::default();
+    scrolled_up(&mut app, &ctx);
+    let start = app.timeline.borrow().scroll_offset;
+    let position = egui::pos2(450.0, 300.0);
+    let mut trimmed_height = 0.0;
+    for step in 0..8 {
+        let mut events = vec![egui::Event::PointerMoved(position)];
+        if step < 3 {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 40.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        if step < 4 {
+            let row = &channel(&mut app).messages[0];
+            trimmed_height += row.row_height.get().height + theme::metrics(&ctx).row_gap;
+            channel(&mut app).messages.pop_front();
+        }
+        frame_with(&mut app, &ctx, 900.0, events);
+    }
+    for _ in 0..30 {
+        frame_with(&mut app, &ctx, 900.0, Vec::new());
+    }
+    let moved = start - app.timeline.borrow().scroll_offset - trimmed_height;
+    assert!(
+        (moved - 120.0).abs() <= 2.0,
+        "scrolled {moved} of the 120 points asked for"
+    );
 }

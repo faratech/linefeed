@@ -9233,6 +9233,10 @@ impl Session {
         let mut reveal_offset = None;
         let mut first_fraction = 0.0;
         let pending_offset = self.timeline.borrow_mut().pending_offset.take();
+        let held = std::mem::take(&mut self.timeline.borrow_mut().held);
+        let mut now_held = Vec::new();
+        // How far the rows on screen moved within the content since last time.
+        let mut shift = None;
         let mut scroll_area = ScrollArea::vertical();
         if let Some(offset) = pending_offset {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
@@ -9328,6 +9332,17 @@ impl Session {
                         );
                     }
                     let bottom = y + height;
+                    if shift.is_none()
+                        && let Some((_, top, tall)) =
+                            held.iter().find(|(key, ..)| *key == msg.message_key)
+                    {
+                        let part = ((viewport.min.y - top) / tall.max(1.0)).clamp(0.0, 1.0);
+                        shift = Some((y + part * height) - (top + part * tall));
+                    }
+                    // A few, in case the first one is trimmed or redacted.
+                    if bottom >= viewport.min.y && now_held.len() < 3 {
+                        now_held.push((msg.message_key.clone(), y, height));
+                    }
                     if first_idx == msgs.len() && bottom >= viewport.min.y {
                         first_idx = i;
                         first_y = y;
@@ -9470,12 +9485,21 @@ impl Session {
         let at_bottom = output.state.clamped_offset().y + output.inner_rect.height()
             >= output.content_size.y - 2.0;
         let target = self.current_target_name();
+        // Stay with the text being read. Adding the rows' movement to wherever
+        // this frame's scrolling ended leaves the wheel, dragging and paging
+        // untouched. At the bottom, egui follows the newest row itself.
+        let correction = shift
+            .filter(|shift: &f32| !stick && reveal_offset.is_none() && shift.abs() > 0.5)
+            .map(|shift| (output.state.clamped_offset().y + shift).max(0.0));
         {
             let mut timeline = self.timeline.borrow_mut();
+            timeline.held = now_held;
             timeline.scroll_offset = output.state.clamped_offset().y;
             timeline.viewport_height = output.inner_rect.height();
             timeline.max_offset = (output.content_size.y - timeline.viewport_height).max(0.0);
-            if let Some(target) = target {
+            if correction.is_some() {
+                // This pass is about to be redone: what it shows was not read.
+            } else if let Some(target) = target {
                 if !restore || !timeline.restore_pending || scroll_interaction {
                     timeline.anchor = Some(identity::ScrollAnchor {
                         message: first_visible
@@ -9509,6 +9533,10 @@ impl Session {
             {
                 timeline.restore_pending = false;
             }
+        }
+        if let Some(offset) = correction {
+            self.timeline.borrow_mut().pending_offset = Some(offset);
+            ui.ctx().request_discard("keep the reading position");
         }
         if let Some(offset) = reveal_offset {
             let mut timeline = self.timeline.borrow_mut();

@@ -72,6 +72,10 @@ pub(crate) struct TimelineView {
     pub restored_hold: bool,
     pub reveal: Option<String>,
     pub pending_offset: Option<f32>,
+    /// The first rows on screen as last laid out, with their top and height
+    /// in the scrolled content: what keeps the reading position when rows
+    /// above it appear, go or change height (#436).
+    pub held: Vec<(String, f32, f32)>,
     pub scroll_offset: f32,
     pub viewport_height: f32,
     pub max_offset: f32,
