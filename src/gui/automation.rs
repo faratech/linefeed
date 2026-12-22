@@ -199,7 +199,8 @@ impl AutomationConfig {
             })
     }
     fn expand(&self, input: &str, context: &ExpansionContext<'_>) -> Result<CommandPlan, String> {
-        if self.unavailable && !reserved(command_word(input).0) {
+        // "//text" is the escaped slash: it names no command or alias (#442).
+        if self.unavailable && !input.starts_with("//") && !reserved(command_word(input).0) {
             return Err("Automation configuration is unavailable; repair it in Settings before running custom commands".into());
         }
         let mut plan = CommandPlan {
@@ -509,6 +510,15 @@ impl Session {
                 nick: &self.my_nick,
             },
         )
+    }
+    /// Whether the text behind a doubled slash looks like a mistyped
+    /// credential command. With no usable aliases only the built-in shapes can
+    /// be recognised, and every other word must still go out (#442).
+    pub(super) fn escaped_text_is_sensitive(&self, text: &str) -> bool {
+        if self.automation.unavailable && !reserved(command_word(text).0) {
+            return super::commands::command_line_contains_credentials(text);
+        }
+        self.draft_is_sensitive(text)
     }
     pub(crate) fn draft_is_sensitive(&self, input: &str) -> bool {
         self.draft_is_sensitive_for(self.current_target_name(), input)
@@ -1280,6 +1290,36 @@ mod tests {
         );
         assert!(shown.iter().any(|line| line.contains("join #rust")));
         assert!(session.server_messages.iter().all(|message| message.no_log));
+    }
+
+    #[test]
+    fn escaped_slash_is_sent_while_automation_is_unavailable() {
+        let (mut session, mut rx) = session(AutomationConfig {
+            unavailable: true,
+            ..AutomationConfig::default()
+        });
+        session.active_session = Some(session.session_from_form().unwrap());
+        let id = session.ensure_target("#room");
+        session.conversation_channel_mut(id).unwrap().joined = true;
+        session.current_conversation = Some(id);
+        session.input_text = "//shrug".into();
+        session.process_input();
+        let shown: Vec<_> = session
+            .conversation_channel(id)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        let sent = rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("not sent: {shown:?}"));
+        let sent = super::super::flatten_test_commands(sent);
+        assert_eq!(sent, [IrcCommand::Privmsg("#room".into(), "/shrug".into())]);
+        // A mistyped credential command still does not go out as chat.
+        session.input_text = "//ns identify hunter2".into();
+        session.process_input();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
