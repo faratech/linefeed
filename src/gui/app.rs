@@ -483,7 +483,11 @@ impl App {
     pub fn start(&mut self, snapshot: Option<UpdateSession>) {
         if let Some(snapshot) = snapshot {
             self.restore_update_session(snapshot);
-            self.workspace.restored = None;
+            if let Some(workspace) = self.workspace.restored.take()
+                && self.settings.resume_workspace
+            {
+                self.restore_workspace_views(workspace);
+            }
         } else if self.settings.resume_workspace
             && let Some(snapshot) = self.workspace.restored.take()
         {
@@ -582,10 +586,20 @@ impl App {
     /// heartbeat: those workers can finish without producing a native event.
     pub fn wants_polling(&self) -> bool {
         self.sessions.iter().any(|s| {
-            s.is_connected() || s.is_connecting() || s.awaiting_reconnect() || s.has_worker()
-        }) || !self.workspace_restores.is_empty()
-            || (self.settings.resume_workspace && self.workspace.is_enabled())
+            s.is_connected()
+                || s.is_connecting()
+                || s.awaiting_reconnect()
+                || s.has_worker()
+                // Queued for the next tick, or spaced out over several.
+                || !s.events.is_empty()
+                || !s.macro_jobs.is_empty()
+        }) || !self.closing_sessions.is_empty()
+            || !self.workspace_restores.is_empty()
+            || (self.settings.resume_workspace && self.workspace.needs_frame())
+            || (self.persist_layout && (self.windows.dirty || self.layout_dirty_since.is_some()))
+            || self.deferred_notification.is_some()
             || self.search.has_pending_work()
+            || self.archive.client.status().indexing
             || self.uploads.has_pending_work()
     }
 
@@ -653,6 +667,20 @@ impl App {
         self.save_settings();
     }
 
+    /// Handle the sessions' queued settings saves now, ahead of their other
+    /// events: those can wait for the next tick.
+    fn adopt_session_config(&mut self) {
+        for index in 0..self.sessions.len() {
+            let events = &mut self.sessions[index].events;
+            let queued = events.len();
+            events.retain(|event| !matches!(event, SessionEvent::SaveConfig));
+            if events.len() != queued {
+                self.sessions[index].export_config(&mut self.settings);
+                self.save_settings();
+            }
+        }
+    }
+
     /// Save the canonical settings and mirror them into every session. The
     /// canonical settings only ever hold a validated connect form (see
     /// `save_settings_from`), so this never persists scratch edits (#316).
@@ -702,6 +730,10 @@ impl App {
         self.follow_system_theme(&ctx);
         self.observe_root_input(&ctx);
         self.tick(&ctx, true);
+        // Drawing acts on input after the tick has captured the workspace.
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.workspace.mark_changed();
+        }
         self.handle_shortcuts(&ctx);
         // Minimized-size restore frames must not change the toolbar's
         // measured layout or rescale the saved floating-window geometry.
@@ -2026,6 +2058,10 @@ impl App {
                     // stop it, or the closed window would reconnect.
                     self.sessions[index].request_manual_disconnect(None);
                     self.closing_sessions.insert(key.conn);
+                } else if self.windows.get(&key).is_some_and(|w| w.detached) {
+                    // The only session stays, so closing its own OS window
+                    // puts it back in the main one (#446).
+                    self.toggle_detached(&key);
                 }
             }
         }
@@ -2080,9 +2116,17 @@ impl App {
         self.show_history_windows(ctx);
         self.show_uploads(ctx);
         if self.show_settings {
+            // A command typed this frame (/ignore) has only queued its save.
+            // Adopt it first, or the sessions are handed the old values (#445).
+            self.adopt_session_config();
+            let before = serde_json::to_value(&self.settings).ok();
             self.show_settings_window(ctx);
-            // Live global edits still apply to every session.
-            self.push_config();
+            // Live global edits still apply to every session. Without one,
+            // leave alone what a session is still editing, like the Channel
+            // List's minimum, saved when that window closes.
+            if before != serde_json::to_value(&self.settings).ok() {
+                self.push_config();
+            }
         }
         if let Some(conn) = self.confirm_disconnect {
             self.show_confirm_disconnect(ctx, conn);
@@ -3417,6 +3461,9 @@ impl App {
                             i.pointer.any_pressed(),
                         )
                     });
+                if ui.ctx().input(|i| !i.events.is_empty()) {
+                    self.workspace.mark_changed();
+                }
                 // Embedded viewports share root input, which was already
                 // handled by App::ui. Native viewports have separate input.
                 let window_shortcuts = if class == egui::ViewportClass::EmbeddedWindow {
@@ -3818,37 +3865,8 @@ impl App {
             session.restore_update_session(entry.state);
             session.input_text.clear();
             let conn = session.id;
-            for mut view in entry.views {
-                let target = match view.target {
-                    Some(target) => match session.id_for_target(&target) {
-                        Some(id) => Some(id),
-                        None => continue,
-                    },
-                    None => None,
-                };
-                let anchor =
-                    view.state
-                        .viewport
-                        .as_ref()
-                        .filter(|anchor| !anchor.at_bottom && anchor.message.is_some())
-                        .cloned()
-                        .or_else(|| {
-                            view.state.last_read.clone().map(|message| {
-                                super::identity::ScrollAnchor {
-                                    message: Some(message),
-                                    fraction: 0.0,
-                                    at_bottom: true,
-                                }
-                            })
-                        });
-                if let Some(anchor) = anchor {
-                    if view.state.viewport.is_none() {
-                        view.state.viewport = Some(anchor.clone());
-                    }
-                    hydrate.push((WindowKey::new(conn, target), anchor));
-                }
-                self.pending_workspace_views
-                    .push((conn, target, view.state));
+            for view in entry.views {
+                self.queue_workspace_view(index, conn, view, &mut hydrate);
             }
         }
         if let Some(session) = self.sessions.get(active) {
@@ -3856,6 +3874,85 @@ impl App {
                 Some(WindowKey::new(session.id, session.current_conversation));
         }
         self.restore_activity(activity);
+        for (key, anchor) in hydrate {
+            self.queue_workspace_restore(key, anchor);
+        }
+    }
+
+    /// Queue one saved view for the window of its conversation in session
+    /// `index`, if that conversation is still open there.
+    fn queue_workspace_view(
+        &mut self,
+        index: usize,
+        conn: ConnId,
+        mut view: super::workspace::WorkspaceView,
+        hydrate: &mut Vec<(WindowKey, super::identity::ScrollAnchor)>,
+    ) {
+        let target = match view.target {
+            Some(target) => match self.sessions[index].id_for_target(&target) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        let anchor = view
+            .state
+            .viewport
+            .as_ref()
+            .filter(|anchor| !anchor.at_bottom && anchor.message.is_some())
+            .cloned()
+            .or_else(|| {
+                view.state
+                    .last_read
+                    .clone()
+                    .map(|message| super::identity::ScrollAnchor {
+                        message: Some(message),
+                        fraction: 0.0,
+                        at_bottom: true,
+                    })
+            });
+        if let Some(anchor) = anchor {
+            if view.state.viewport.is_none() {
+                view.state.viewport = Some(anchor.clone());
+            }
+            hydrate.push((WindowKey::new(conn, target), anchor));
+        }
+        self.pending_workspace_views
+            .push((conn, target, view.state));
+    }
+
+    /// After an update restart the update snapshot has already brought back
+    /// the sessions, tabs, drafts and connections. Take from the saved
+    /// workspace only what it lacks: Activity, reply targets and reading
+    /// positions (#444). Nothing else is read from it, so no conversation or
+    /// connection comes back and no credential is used.
+    fn restore_workspace_views(&mut self, snapshot: super::workspace::WorkspaceSnapshot) {
+        let mut hydrate = Vec::new();
+        let mut unmatched: Vec<usize> = (0..self.sessions.len()).collect();
+        for entry in snapshot.sessions {
+            let Some(position) = unmatched.iter().position(|&index| {
+                self.sessions[index].logical_network_key().as_ref() == Some(&entry.expected_network)
+            }) else {
+                continue;
+            };
+            let index = unmatched.remove(position);
+            let conn = self.sessions[index].id;
+            for mut view in entry.views {
+                let target = view
+                    .target
+                    .as_deref()
+                    .and_then(|target| self.sessions[index].id_for_target(target));
+                // The update snapshot's draft is the newer one.
+                view.state.draft = self
+                    .pending_inputs
+                    .iter()
+                    .find(|(owner, id, _)| *owner == conn && *id == target)
+                    .map(|(_, _, draft)| draft.clone())
+                    .unwrap_or_default();
+                self.queue_workspace_view(index, conn, view, &mut hydrate);
+            }
+        }
+        self.restore_activity(snapshot.activity);
         for (key, anchor) in hydrate {
             self.queue_workspace_restore(key, anchor);
         }
@@ -4412,21 +4509,56 @@ mod tests {
         app
     }
 
+    /// Frames without input, as the repaint timer drives them, until nothing
+    /// asks for another.
+    fn idle(app: &mut App, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.wants_polling() {
+            assert!(Instant::now() < deadline, "the app never became idle");
+            std::thread::sleep(Duration::from_millis(100));
+            frame(app, ctx);
+        }
+    }
+
     #[test]
     fn offline_workspace_saving_keeps_the_event_loop_polling() {
         let mut app = test_app();
         assert!(!app.wants_polling());
-        let path = std::env::temp_dir()
-            .join(format!(
-                "linefeed-offline-poll-{}",
-                super::super::new_profile_id()
-            ))
-            .join("workspace.json");
-        app.workspace = super::super::workspace::WorkspaceStore::open(path);
+        let path = std::env::temp_dir().join(format!(
+            "linefeed-offline-poll-{}",
+            super::super::new_profile_id()
+        ));
+        app.workspace = super::super::workspace::WorkspaceStore::open(path.clone());
         app.settings.resume_workspace = true;
-        assert!(app.wants_polling());
+        app.sessions[0].server_host = "irc.example".into();
+        app.sessions[0].active_session = app.sessions[0].session_from_form().ok();
+        app.sessions[0].show_connect_dialog = false;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx);
+        // Everything is saved: resuming alone is no reason to wake (#467).
+        idle(&mut app, &ctx);
+
+        // Typed just after a checkpoint, so not captured by its own frame.
+        app.sessions[0].add_server_message(ChatMessage::system("x"));
+        app.workspace.checkpoint_due();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        app.windows.get_mut(&status).unwrap().view.input_text = "unsaved draft".into();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerGone],
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.wants_polling(), "an unsaved change needs a frame");
+        idle(&mut app, &ctx);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("unsaved draft"), "{saved}");
+
         app.settings.resume_workspace = false;
         assert!(!app.wants_polling());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -4484,6 +4616,45 @@ mod tests {
             .flat_map(super::super::flatten_test_commands)
             .map(|c| c.to_string())
             .collect()
+    }
+
+    /// Run with `cargo test --release --locked timed_busy_sidebar -- --ignored --nocapture`.
+    /// Counting unread mentions for a sidebar of busy background channels,
+    /// which happens for every conversation on every frame.
+    #[test]
+    #[ignore = "local benchmark, wall time depends on build and machine"]
+    fn timed_busy_sidebar() {
+        let mut app = test_app();
+        app.sessions[0].show_connect_dialog = false;
+        for tab in 0..80 {
+            let id = app.sessions[0].ensure_history_target(&format!("#busy{tab}"));
+            let channel = app.sessions[0].conversations.channel_mut(id).unwrap();
+            for line in 0..1000 {
+                let mut row = ChatMessage::new_fmt("bob", &format!("line {line}"), "short");
+                row.counts_unread = true;
+                row.is_highlight = line % 250 == 0;
+                channel.messages.push_back(row);
+            }
+            channel.unread = 1500;
+        }
+        app.sync_windows();
+        let count = |app: &App| -> usize {
+            app.sessions[0]
+                .conversations
+                .values()
+                .map(super::super::Channel::unread_mentions)
+                .sum()
+        };
+        assert_eq!(count(&app), 320);
+        let mut samples: Vec<_> = (0..15)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                std::hint::black_box(count(&app));
+                start.elapsed()
+            })
+            .collect();
+        samples.sort();
+        eprintln!("80 busy channels, one count of each: {:?}", samples[7]);
     }
 
     fn frame(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
@@ -6838,6 +7009,321 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn dialogs_stay_above_the_active_chat_window() {
+        type Open = fn(&mut App);
+        let dialogs: [(&str, egui::Id, Open); 4] = [
+            ("Activity", egui::Id::unique("linefeed_activity"), |app| {
+                app.toggle_activity(None)
+            }),
+            (
+                "History search",
+                egui::Id::unique(Some("History search")),
+                |app| app.search.open = true,
+            ),
+            (
+                "Historical context",
+                egui::Id::unique(Some("Historical context")),
+                |app| {
+                    app.open_archive_context(super::super::identity::MessageRef {
+                        conversation: app.sessions[0].conversation_key("#rust"),
+                        archive_id: None,
+                        server_msgid: Some("parent".into()),
+                        server_time: None,
+                    })
+                },
+            ),
+            ("File sharing", egui::Id::unique("File transfers"), |app| {
+                app.uploads.open = true
+            }),
+        ];
+        for (name, id, open) in dialogs {
+            let (mut app, rust) = rust_with_topic("Rust talk");
+            app.windows.mode = LayoutMode::Floating;
+            let ctx = egui::Context::default();
+            settled(&mut app, &ctx, 1024.0);
+            open(&mut app);
+            for _ in 0..3 {
+                settled(&mut app, &ctx, 1024.0);
+            }
+            let dialog = ctx
+                .memory(|memory| memory.area_rect(id))
+                .unwrap_or_else(|| panic!("{name} is open"));
+            let chat = app.windows.get(&rust).unwrap().child_rect.unwrap();
+            let overlap = dialog.intersect(chat);
+            assert!(overlap.is_positive(), "{name}: {dialog:?} {chat:?}");
+            assert_eq!(
+                ctx.layer_id_at(overlap.center()).map(|layer| layer.id),
+                Some(id),
+                "{name} is in front of the chat window"
+            );
+        }
+    }
+
+    fn frames(app: &mut App, ctx: &egui::Context, focused: bool, events: Vec<egui::Event>) {
+        let mut events = events;
+        for _ in 0..6 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    focused,
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui),
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    /// A mention in #rust, then enough later lines to push it out of
+    /// scrollback.
+    fn mention_then_overflow(app: &mut App) {
+        app.sessions[0].max_scrollback = 100;
+        feed(app, 0, ":bob!u@h PRIVMSG #rust :me: look at this");
+        for line in 0..150 {
+            feed(app, 0, &format!(":bob!u@h PRIVMSG #rust :line {line}"));
+        }
+        app.process_events();
+    }
+
+    #[test]
+    fn reading_to_the_bottom_clears_activity_that_left_scrollback() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        let ctx = egui::Context::default();
+        app.user_activate(status);
+        frames(&mut app, &ctx, true, Vec::new());
+        mention_then_overflow(&mut app);
+        assert!(!app.activity.items[0].read);
+
+        app.user_activate(rust);
+        frames(&mut app, &ctx, false, Vec::new());
+        assert!(!app.activity.items[0].read, "nobody is looking");
+
+        frames(&mut app, &ctx, true, Vec::new());
+        assert!(app.activity.items[0].read, "read to the bottom");
+    }
+
+    #[test]
+    fn a_scrolled_up_conversation_keeps_its_activity_unread() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        for line in 0..80 {
+            feed(&mut app, 0, &format!(":bob!u@h PRIVMSG #rust :old {line}"));
+        }
+        let ctx = egui::Context::default();
+        app.user_activate(rust);
+        frames(&mut app, &ctx, true, Vec::new());
+        let over_rows = egui::pos2(500.0, 350.0);
+        frames(
+            &mut app,
+            &ctx,
+            true,
+            vec![
+                egui::Event::PointerMoved(over_rows),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 10.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        let at_bottom = app
+            .windows
+            .get(&rust)
+            .unwrap()
+            .view
+            .timeline
+            .borrow()
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.at_bottom);
+        assert!(!at_bottom, "the wheel scrolled up");
+        mention_then_overflow(&mut app);
+        frames(&mut app, &ctx, true, Vec::new());
+        assert!(!app.activity.items[0].read);
+    }
+
+    #[test]
+    fn closing_the_only_detached_status_window_reattaches_it() {
+        let mut app = test_app();
+        app.sync_windows();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        app.toggle_detached(&status);
+        assert!(app.windows.get(&status).unwrap().detached);
+
+        app.request_close(status);
+        assert!(!app.windows.get(&status).unwrap().detached);
+    }
+
+    #[test]
+    fn an_open_settings_window_keeps_what_commands_changed() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let ctx = egui::Context::default();
+        app.open_settings(app.sessions[0].id);
+        // Settings hosted in a detached window: the command is typed and the
+        // dialog drawn before the session's events are processed.
+        for (index, nick) in [(0, "mallory"), (1, "trudy")] {
+            app.sessions[index].process_command(&format!("/ignore {nick}"));
+            let mut output = ctx.run_ui(Default::default(), |ui| app.show_global_dialogs(ui.ctx()));
+            output.textures_delta.clear();
+            app.process_events();
+        }
+        assert_eq!(app.settings.ignore_list, ["mallory", "trudy"]);
+        for session in &app.sessions {
+            assert_eq!(session.ignore_list, ["mallory", "trudy"]);
+        }
+
+        // The Channel List saves its minimum when it closes; an idle Settings
+        // window must not put it back while it is being edited.
+        app.sessions[1].list_min_users = 25;
+        let mut output = ctx.run_ui(Default::default(), |ui| app.show_global_dialogs(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.sessions[1].list_min_users, 25);
+    }
+
+    #[test]
+    fn an_update_restart_keeps_activity_reply_targets_and_reading_positions() {
+        let (mut original, _rx_a, _rx_b) = two_networks();
+        original.settings.resume_workspace = true;
+        for line in 0..80 {
+            feed(
+                &mut original,
+                0,
+                &format!(":bob!u@h PRIVMSG #rust :old {line}"),
+            );
+        }
+        feed(&mut original, 0, ":me!u@h JOIN #closed");
+        feed(&mut original, 0, ":bob!u@h PRIVMSG #rust :me: look");
+        original.process_events();
+        original.sync_windows();
+        let conn = original.sessions[0].id;
+        let rust = target_key(&original, conn, "#rust");
+        let message = original.sessions[0]
+            .conversation_channel(rust.conversation.unwrap())
+            .unwrap()
+            .messages
+            .iter()
+            .nth(10)
+            .unwrap()
+            .clone();
+        let reference = original.sessions[0].live_message_reference("#rust", &message);
+        {
+            let view = &mut original.windows.get_mut(&rust).unwrap().view;
+            view.input_text = "half written".into();
+            view.composer.reply_to = Some(reference.clone());
+            let timeline = view.timeline.get_mut();
+            timeline.last_read = Some(reference.clone());
+            timeline.anchor = Some(super::super::identity::ScrollAnchor {
+                message: Some(reference.clone()),
+                fraction: 0.0,
+                at_bottom: false,
+            });
+        }
+        let workspace = original.capture_workspace();
+        // Closed and disconnected after the checkpoint: the update snapshot
+        // is the authority on both.
+        original.sessions[0].close_tab("#closed");
+        feed(&mut original, 0, ":me!u@h PART #closed");
+        original.sync_windows();
+        original.sessions[1].request_manual_disconnect(None);
+        let update = original.update_session();
+
+        let mut app = App::with_settings(original.settings.clone(), LayoutFile::default());
+        app.workspace.restored = Some(workspace);
+        app.start(Some(update));
+        app.sync_windows();
+        app.checkpoint_workspace();
+
+        assert_eq!(app.sessions.len(), 2);
+        assert!(!app.sessions[1].is_connecting() && !app.sessions[1].awaiting_reconnect());
+        assert!(app.sessions[0].id_for_target("#closed").is_none());
+        assert_eq!(app.activity.items.len(), 1);
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        let view = &app.windows.get(&rust).unwrap().view;
+        assert_eq!(view.input_text, "half written");
+        assert_eq!(view.composer.reply_to.as_ref(), Some(&reference));
+        let timeline = view.timeline.borrow();
+        assert_eq!(timeline.last_read.as_ref(), Some(&reference));
+        assert!(timeline.anchor.as_ref().is_some_and(|a| !a.at_bottom));
+    }
+
+    /// How many widgets one frame builds whose name holds `needle`, as a
+    /// screen reader is told of them, scrolled into view or not.
+    fn built_with(app: &mut App, ctx: &egui::Context, needle: &str) -> usize {
+        ctx.enable_accesskit();
+        let output = frame(app, ctx);
+        let update = output.platform_output.accesskit_update.unwrap();
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label()
+                    .or_else(|| node.value())
+                    .is_some_and(|name| name.contains(needle))
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_long_activity_list_lays_out_only_the_rows_in_view() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        for number in 0..1000 {
+            feed(&mut app, 0, &format!(":bob!u@h PRIVMSG me :entry {number}"));
+        }
+        app.process_events();
+        app.sync_windows();
+        assert_eq!(app.activity.items.len(), 1000);
+        app.toggle_activity(None);
+        let ctx = egui::Context::default();
+        settled(&mut app, &ctx, 1024.0);
+        let rows = built_with(&mut app, &ctx, "PM PM from bob");
+        assert!((1..60).contains(&rows), "{rows} rows built");
+    }
+
+    #[test]
+    fn channel_info_lays_out_only_the_members_in_view() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let names: Vec<String> = (0..2000)
+            .map(|number| format!("member{number:04}"))
+            .collect();
+        for chunk in names.chunks(40) {
+            feed(
+                &mut app,
+                0,
+                &format!(":srv 353 me = #rust :{}", chunk.join(" ")),
+            );
+        }
+        feed(&mut app, 0, ":srv 366 me #rust :End of /NAMES list.");
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        app.user_activate(rust);
+        app.sessions[0].show_channel_info = true;
+        app.sessions[0].channel_info_target = rust.conversation;
+        let ctx = egui::Context::default();
+        let painted = settled(&mut app, &ctx, 1024.0);
+        let header = painted
+            .texts
+            .iter()
+            .find(|(text, _, _)| text.starts_with("Users ("))
+            .expect("the dialog lists users")
+            .1
+            .center();
+        click(&mut app, &ctx, 1024.0, header);
+        for _ in 0..20 {
+            settled(&mut app, &ctx, 1024.0);
+        }
+        // The people list beside the chat shows its own handful.
+        let members = built_with(&mut app, &ctx, "member");
+        assert!((1..120).contains(&members), "{members} members built");
     }
 
     #[test]

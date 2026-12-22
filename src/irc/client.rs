@@ -283,6 +283,58 @@ where
     connect_first_reachable(&addrs, deadline, shares, connect).await
 }
 
+/// How long the STS probe gives an address before trying the next beside it.
+const STS_PROBE_STAGGER: Duration = Duration::from_millis(250);
+
+/// Connect the STS probe to whichever of `addrs` answers first. A dead first
+/// address must not hide the policy (#430), and neither may a slow link: the
+/// real connection waits much longer than the probe can, and would then send
+/// PASS in plaintext. So the addresses are raced, each started shortly after
+/// the one before, and none is given up on until `deadline`.
+async fn connect_sts_probe<T, F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+    mut connect: F,
+) -> std::io::Result<T>
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut waiting = addrs.iter();
+    let mut attempts = Vec::new();
+    let mut last_error = std::io::ErrorKind::AddrNotAvailable.into();
+    loop {
+        if let Some(addr) = waiting.next() {
+            attempts.push(Box::pin(connect(*addr)));
+        } else if attempts.is_empty() {
+            return Err(last_error);
+        }
+        let next = if waiting.len() == 0 {
+            deadline
+        } else {
+            deadline.min(tokio::time::Instant::now() + STS_PROBE_STAGGER)
+        };
+        let any = std::future::poll_fn(|cx| {
+            for index in 0..attempts.len() {
+                if let std::task::Poll::Ready(result) = attempts[index].as_mut().poll(cx) {
+                    drop(attempts.swap_remove(index));
+                    return std::task::Poll::Ready(result);
+                }
+            }
+            std::task::Poll::Pending
+        });
+        match tokio::time::timeout_at(next, any).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            // Refused: the next address need not wait its turn.
+            Ok(Err(error)) => last_error = error,
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Watch the command channel while a connection phase is otherwise blocked.
 /// A queued QUIT or a closed channel is cancellation; other commands are kept
 /// in order and delivered once registration succeeds.
@@ -797,6 +849,19 @@ fn parse_sts_value(value: &str) -> (Option<u16>, Option<u64>) {
 fn sts_policy_target(value: &str, current_port: u16) -> Option<(u16, u64)> {
     let (advertised_port, duration) = parse_sts_value(value);
     duration.map(|duration| (advertised_port.unwrap_or(current_port), duration))
+}
+
+/// Apply a stored STS policy to the profile about to connect. The policy
+/// port is where an insecure connection is upgraded to; a profile that already
+/// uses TLS may name another service on the same host (a bouncer, say), and
+/// keeps its port so its credentials go where it said (#429). Either way the
+/// certificate must be valid.
+fn apply_sts_policy(config: &mut ServerConfig, policy_port: u16) {
+    if !config.use_tls {
+        config.port = policy_port;
+    }
+    config.use_tls = true;
+    config.accept_invalid_certs = false;
 }
 
 /// A plaintext connection's own CAP LS advertised STS. The IRCv3 STS rules
@@ -1372,9 +1437,7 @@ impl IrcClient {
         // STS parsing and probing have focused unit coverage below.
         if !cfg!(test) {
             if let Some(policy) = active_sts_policy(&self.config.host) {
-                self.config.use_tls = true;
-                self.config.accept_invalid_certs = false;
-                self.config.port = policy.port;
+                apply_sts_policy(&mut self.config, policy.port);
             } else if !self.config.use_tls
                 && let Some(port) = Self::probe_sts_upgrade(
                     &self.config.host,
@@ -1571,11 +1634,13 @@ impl IrcClient {
             _ = wait_for_disconnect(outgoing_rx, pending_commands) => {
                 return Err("Connection cancelled during STS probe".into());
             }
-            result = tokio::time::timeout_at(deadline, TcpStream::connect((host, port))) => {
-                match result {
-                    Ok(Ok(stream)) => stream,
-                    _ => return Ok(None),
-                }
+            result = async {
+                let lookup = tokio::net::lookup_host((host, port));
+                let addrs: Vec<_> = tokio::time::timeout_at(deadline, lookup).await.ok()?.ok()?.collect();
+                connect_sts_probe(&addrs, deadline, TcpStream::connect).await.ok()
+            } => match result {
+                Some(stream) => stream,
+                None => return Ok(None),
             }
         };
         Self::probe_sts_over(stream, deadline, incoming_tx, outgoing_rx, pending_commands).await
@@ -2281,12 +2346,11 @@ impl IrcClient {
                     if available_tokens.contains_key("znc.in/self-message") {
                         caps_to_request.push("znc.in/self-message");
                     }
-                    if available_tokens.contains_key("znc.in/playback")
-                        && available_tokens.contains_key("batch")
-                        && !available_tokens.contains_key("draft/chathistory")
-                    {
-                        caps_to_request.push("znc.in/playback");
-                    }
+                    // znc.in/playback is deliberately not requested: it
+                    // makes the playback module drop the lines ZNC replays on
+                    // attach, and with AutoClearChanBuffer (the default) ZNC
+                    // clears the buffer anyway, before any PLAY could ask for
+                    // it (#441). Without it ZNC replays everything itself.
                 }
             }
         }
@@ -3390,6 +3454,192 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
         }
+    }
+
+    /// #430: a first address that never answers must leave the probe time to
+    /// reach the next one and read the policy from it.
+    #[test]
+    fn a_silent_first_address_does_not_hide_the_sts_policy() {
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream
+                    .write_all(b":srv CAP * LS :sts=port=6697,duration=60\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+            // Never dialled: the connector below leaves it unanswered.
+            let dead: std::net::SocketAddr = "192.0.2.1:6667".parse().unwrap();
+            let deadline = tokio::time::Instant::now() + STS_PROBE_TIMEOUT;
+            let stream = connect_sts_probe(&[dead, live], deadline, |addr| async move {
+                if addr == dead {
+                    std::future::pending::<()>().await;
+                }
+                TcpStream::connect(addr).await
+            })
+            .await
+            .expect("the live address is reached");
+
+            let (incoming_tx, _incoming_rx) = mpsc::channel(4);
+            let (_command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let port = IrcClient::probe_sts_over(
+                stream,
+                deadline,
+                &incoming_tx,
+                &mut command_rx,
+                &mut VecDeque::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(port, Some(6697));
+            server.await.unwrap();
+        });
+    }
+
+    /// A slow link must not hide the policy either: PASS would follow in
+    /// plaintext. No address may be given up on while there is time left.
+    #[test]
+    fn slow_addresses_do_not_hide_the_sts_policy() {
+        test_runtime().block_on(async {
+            let addrs: Vec<std::net::SocketAddr> = (1..=8)
+                .map(|n| format!("192.0.2.{n}:6667").parse().unwrap())
+                .collect();
+            for count in [1, 3, 8] {
+                let deadline = tokio::time::Instant::now() + STS_PROBE_TIMEOUT;
+                let reached = connect_sts_probe(&addrs[..count], deadline, |addr| async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    Ok(addr)
+                })
+                .await;
+                assert_eq!(reached.ok(), Some(addrs[0]), "with {count} addresses");
+            }
+        });
+    }
+
+    /// Refusals move on at once, and the probe ends with its deadline.
+    #[test]
+    fn the_sts_probe_skips_refusals_and_ends_on_time() {
+        test_runtime().block_on(async {
+            let addrs: Vec<std::net::SocketAddr> = (1..=20)
+                .map(|n| format!("192.0.2.{n}:6667").parse().unwrap())
+                .collect();
+            let live = addrs[19];
+            let started = tokio::time::Instant::now();
+            let reached =
+                connect_sts_probe(&addrs, started + STS_PROBE_TIMEOUT, |addr| async move {
+                    if addr == live {
+                        Ok(addr)
+                    } else {
+                        Err(std::io::ErrorKind::ConnectionRefused.into())
+                    }
+                })
+                .await;
+            assert_eq!(reached.ok(), Some(live));
+            assert!(started.elapsed() < STS_PROBE_STAGGER);
+
+            let started = tokio::time::Instant::now();
+            let budget = Duration::from_millis(600);
+            let silent = |_| std::future::pending::<std::io::Result<()>>();
+            let reached = connect_sts_probe(&addrs, started + budget, silent).await;
+            assert_eq!(reached.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < budget * 2);
+            assert!(
+                connect_sts_probe(&[], started + budget, silent)
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    /// #441: a ZNC connection must leave the buffer replay to ZNC. Holding
+    /// znc.in/playback suppresses it, whether or not PLAY is ever sent.
+    #[test]
+    fn znc_connections_do_not_suppress_the_buffer_replay() {
+        test_runtime().block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_read = BufReader::new(client_read);
+            let (server_read, mut server_write) = tokio::io::split(server_io);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_read);
+                server_write
+                    .write_all(
+                        b":znc CAP * LS :batch server-time znc.in/playback znc.in/self-message\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut requested = Vec::new();
+                loop {
+                    let line = read_wire_line(&mut reader).await;
+                    if let Some(caps) = line.strip_prefix("CAP REQ :") {
+                        requested.extend(caps.split_whitespace().map(str::to_string));
+                        let ack = format!(":znc CAP * ACK :{caps}\r\n");
+                        server_write.write_all(ack.as_bytes()).await.unwrap();
+                    } else if line == "CAP END" {
+                        break;
+                    }
+                }
+                server_write
+                    .write_all(b":znc 001 alice :Welcome\r\n")
+                    .await
+                    .unwrap();
+                requested
+            });
+            let client = IrcClient::new(ServerConfig {
+                nick: "alice".into(),
+                password: Some("secret".into()),
+                bouncer: Some(crate::irc::bouncer::BouncerBinding {
+                    provider: crate::irc::bouncer::BouncerProvider::Znc,
+                    account: "alice".into(),
+                    network: "libera".into(),
+                    client_id: "test".into(),
+                }),
+                ..ServerConfig::default()
+            });
+            let (msg_tx, _msg_rx) = mpsc::channel(100);
+            let (_nick_tx, mut nick_rx) = mpsc::unbounded_channel::<String>();
+            client
+                .send_registration(&mut client_write, &mut client_read, &msg_tx, &mut nick_rx)
+                .await
+                .unwrap();
+            let requested = server.await.unwrap();
+            assert!(requested.iter().any(|cap| cap == "znc.in/self-message"));
+            assert!(
+                !requested.iter().any(|cap| cap == "znc.in/playback"),
+                "{requested:?}"
+            );
+        });
+    }
+
+    /// STS only governs upgrading insecure connections: a TLS profile for
+    /// another service on the same host (a bouncer, say) must keep its port,
+    /// or its credentials go to the ircd instead (#429).
+    #[test]
+    fn a_stored_sts_policy_redirects_only_a_plaintext_profile() {
+        let mut bouncer = ServerConfig {
+            port: 6501,
+            use_tls: true,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut bouncer, 6697);
+        assert_eq!(bouncer.port, 6501);
+        assert!(bouncer.use_tls);
+        assert!(!bouncer.accept_invalid_certs);
+
+        let mut plain = ServerConfig {
+            port: 6667,
+            use_tls: false,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut plain, 6697);
+        assert_eq!(plain.port, 6697);
+        assert!(plain.use_tls);
+        assert!(!plain.accept_invalid_certs);
     }
 
     #[test]

@@ -423,7 +423,7 @@ fn worker(
 /// another launch would otherwise wait on it until its own timeout (#272).
 fn record_check(paths: &Paths, checked: u64) -> io::Result<u64> {
     let lock = paths.transaction_lock()?;
-    lock.try_lock().map_err(io::Error::other)?;
+    install::timed_lock(&lock, false, Duration::from_millis(500))?;
     install::write_json(&paths.state.join("last-check.json"), &checked)?;
     Ok(checked)
 }
@@ -1326,7 +1326,9 @@ mod tests {
                 let _ = a_done.send(());
             });
             b_hears_a.recv().unwrap();
-            let _ = stamped_check_at(shared, B, || {
+            // Takes its channels along, so that a check that cannot be stamped
+            // fails the test instead of leaving the other one waiting.
+            let _ = stamped_check_at(shared, B, move || {
                 b_stamped.send(()).unwrap();
                 if a_fails_first {
                     b_hears_a_done.recv().unwrap();
@@ -1336,6 +1338,22 @@ mod tests {
             let _ = b_done.send(());
         });
         (root, paths)
+    }
+    /// A process another thread is just starting holds a copy of the lock
+    /// until it runs its own program.
+    #[test]
+    fn a_check_waits_for_a_lock_that_is_held_for_a_moment() {
+        let (root, paths, _tx) = staged_fixture("0.0.10");
+        let lock = paths.transaction_lock().unwrap();
+        lock.try_lock().unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(lock);
+        });
+        let recorded = record_check(&paths, 1_000_000);
+        released.join().unwrap();
+        assert_eq!(recorded.unwrap(), 1_000_000);
+        let _ = fs::remove_dir_all(root);
     }
     #[test]
     fn overlapping_failed_checks_never_leave_a_day_long_suppression_in_either_order() {

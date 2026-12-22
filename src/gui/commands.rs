@@ -26,7 +26,7 @@ impl Session {
             // message "/ns identify pw" (or be echoed and logged in a
             // NickServ tab, where the leading slash hides the keyword).
             // /say remains the deliberate way to send such text.
-            if self.draft_is_sensitive(text) {
+            if self.escaped_text_is_sensitive(text) {
                 self.add_message_to_current(
                     ChatMessage::system(
                         "Not sent: this looks like a credential command typed with a doubled \
@@ -304,7 +304,7 @@ impl Session {
                 };
                 if let Some(channel) = channel {
                     let text = (!text.is_empty()).then(|| text.to_string());
-                    self.send_command(IrcCommand::Topic(channel, text));
+                    self.send_user_query(IrcCommand::Topic(channel, text));
                 } else {
                     self.add_message_to_current(ChatMessage::system(
                         "/topic works in a channel tab",
@@ -650,7 +650,7 @@ impl Session {
                     // legitimate (#156). While the channel is live,
                     // send_command reports its own accurate row for
                     // too-long / denied-tag failures.
-                    let sent = self.send_command(IrcCommand::Raw(args.to_string()));
+                    let sent = self.send_user_query(IrcCommand::Raw(args.to_string()));
                     self.report_send_failure(sent, "Not connected - server command not sent");
                 }
             }
@@ -690,6 +690,7 @@ impl Session {
                                     shown: 0,
                                     page_limit: page,
                                     announce_arrivals: false,
+                                    requested: true,
                                 }),
                             ))
                         }
@@ -714,6 +715,7 @@ impl Session {
                                     page_limit: page,
                                     // A dump the user asked for, not news.
                                     announce_arrivals: false,
+                                    requested: true,
                                 }),
                             ))
                         }
@@ -827,11 +829,7 @@ impl Session {
                     ));
                     return;
                 };
-                if self.request_latest_history(
-                    &target,
-                    requested_limit,
-                    super::HistoryPlacement::Prepend,
-                ) {
+                if self.request_user_history(&target, requested_limit) {
                     self.prepare_history_target(&target);
                 } else {
                     self.add_message_to_current(ChatMessage::system(
@@ -950,9 +948,9 @@ impl Session {
 
             "WHO" => {
                 if !args.is_empty() {
-                    self.send_command(IrcCommand::Who(args.to_string()));
+                    self.send_user_query(IrcCommand::Who(args.to_string()));
                 } else if let Some(channel) = &self.current_target().map(str::to_string) {
-                    self.send_command(IrcCommand::Who(channel.clone()));
+                    self.send_user_query(IrcCommand::Who(channel.clone()));
                 }
             }
 
@@ -974,11 +972,11 @@ impl Session {
 
             "NAMES" => {
                 if !args.is_empty() {
-                    self.send_command(IrcCommand::Names(Some(args.to_string())));
+                    self.send_user_query(IrcCommand::Names(Some(args.to_string())));
                 } else if let Some(channel) = &self.current_target().map(str::to_string)
                     && self.is_channel_name(channel)
                 {
-                    self.send_command(IrcCommand::Names(Some(channel.clone())));
+                    self.send_user_query(IrcCommand::Names(Some(channel.clone())));
                 } else {
                     // Not a channel tab: NAMES <nick> is meaningless (#314).
                     self.add_message_to_current(ChatMessage::system("Usage: /names <#channel>"));
@@ -1077,7 +1075,7 @@ impl Session {
                 } else {
                     // Show ban list
                     if let Some(channel) = &self.current_target().map(str::to_string) {
-                        self.send_command(IrcCommand::Mode(
+                        self.send_user_query(IrcCommand::Mode(
                             channel.clone(),
                             Some("+b".to_string()),
                             Vec::new(),
@@ -1272,7 +1270,7 @@ impl Session {
                         .filter(|name| self.network_support.is_channel(name));
                     if let Some((target, mode, params)) = mode_command_args(args, shorthand_target)
                     {
-                        self.send_command(IrcCommand::Mode(target, mode, params));
+                        self.send_user_query(IrcCommand::Mode(target, mode, params));
                     } else {
                         self.add_message_to_current(ChatMessage::system(
                             "Usage: /mode [target] [+/-modes] [params]",
@@ -1280,7 +1278,7 @@ impl Session {
                     }
                 } else if let Some(channel) = &self.current_target().map(str::to_string) {
                     // Query channel modes
-                    self.send_command(IrcCommand::Mode(channel.clone(), None, Vec::new()));
+                    self.send_user_query(IrcCommand::Mode(channel.clone(), None, Vec::new()));
                 }
             }
 
@@ -2034,7 +2032,7 @@ impl Session {
                             .filter(|line| !line.trim().is_empty())
                             .enumerate()
                             .map(|(i, line)| {
-                                let shown = if self.draft_is_sensitive(line) {
+                                let shown = if self.perform_line_is_sensitive(line) {
                                     "<credential command redacted>"
                                 } else {
                                     line
@@ -3256,6 +3254,31 @@ mod tests {
             app.conversations.insert(target.to_string(), Channel::new());
         }
         assert!(app.select_target(target));
+    }
+
+    #[test]
+    fn typed_queries_print_replies_that_no_tab_shows() {
+        let (mut app, _rx) = connected_command_app();
+        app.process_command("/who *.example");
+        app.process_command("/names #away");
+        app.process_command("/mode #away");
+        for line in [
+            ":s 352 test #x user host.example s bob H :0 Bob",
+            ":s 315 test *.example :End of /WHO list.",
+            ":s 353 test = #away :@carol dave",
+            ":s 366 test #away :End of /NAMES list.",
+            ":s 324 test #away +nt",
+        ] {
+            app.handle_incoming_message(crate::irc::IrcMessage::parse(line).unwrap());
+        }
+        let shown: Vec<&str> = app
+            .server_messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        for part in ["user@host.example", "@carol dave", "+nt"] {
+            assert!(shown.iter().any(|line| line.contains(part)), "{shown:?}");
+        }
     }
 
     #[test]

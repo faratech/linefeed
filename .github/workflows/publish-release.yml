@@ -46,4 +46,6 @@ jobs:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         with:
           identifier: faratech.linefeed
+          # Otherwise the ref this run was started from, which is main (#455).
+          release-tag: ${{ inputs.tag }}
           token: ${{ secrets.WINGET_TOKEN }}

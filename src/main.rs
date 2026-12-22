@@ -291,6 +291,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             gui::fonts::install(&cc.egui_ctx);
+            #[cfg(windows)]
+            systray::set_wake_context(&cc.egui_ctx);
 
             // Reduce texture memory by discarding image data after GPU upload
             cc.egui_ctx.options_mut(|opts| {

@@ -271,17 +271,31 @@ impl App {
         let Some(channel) = self.sessions[index].conversation_channel(id) else {
             return;
         };
-        if let Some(read) = channel.messages.position(&last_read) {
-            for item in &mut self.activity.items {
-                if !item.read
-                    && item.read_conversation == last_read.conversation
-                    && channel
-                        .messages
-                        .position(&item.reference)
-                        .is_some_and(|index| index <= read)
-                {
-                    item.read = true;
-                }
+        // A focused window at the bottom has seen all of its conversation,
+        // including what has since left scrollback (#437).
+        let caught_up = self.sessions[index].window_focused && {
+            let timeline = window.view.timeline.borrow();
+            !timeline.restore_pending
+                && !timeline.restored_hold
+                && !timeline.hydrating
+                && timeline
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.at_bottom)
+        };
+        let read = channel.messages.position(&last_read);
+        for item in &mut self.activity.items {
+            if !item.read
+                && item.read_conversation == last_read.conversation
+                && (caught_up
+                    || read.is_some_and(|read| {
+                        channel
+                            .messages
+                            .position(&item.reference)
+                            .is_some_and(|index| index <= read)
+                    }))
+            {
+                item.read = true;
             }
         }
     }
@@ -357,7 +371,10 @@ impl App {
         let mut navigate = None;
         egui::Window::new("Activity")
             .id(egui::Id::unique("linefeed_activity"))
+            // Above the chat window that is raised every frame (#435).
+            .order(egui::Order::Foreground)
             .open(&mut open)
+            .default_width(360.0)
             .default_size([420.0, 420.0])
             .min_size([120.0, 80.0])
             .max_size(
@@ -370,23 +387,52 @@ impl App {
                         item.read = true;
                     }
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if self.activity.items.is_empty() {
-                        ui.label("Mentions and private messages will appear here.");
-                    }
-                    for item in &mut self.activity.items {
-                        let label = format!(
-                            "{}{}\n{}",
-                            if item.mention { "@ " } else { "PM " },
-                            item.title,
-                            item.preview
+                if self.activity.items.is_empty() {
+                    ui.label("Mentions and private messages will appear here.");
+                    return;
+                }
+                // Two lines each, all the same height, so that only the rows
+                // in view are laid out.
+                let line = ui.text_style_height(&egui::TextStyle::Body);
+                let height = (line * 2.0 + 8.0).ceil();
+                let rows = self.activity.items.len();
+                super::widgets::virtual_rows(
+                    egui::ScrollArea::vertical(),
+                    ui,
+                    height,
+                    rows,
+                    |ui, row| {
+                        let item = &mut self.activity.items[row];
+                        let title =
+                            format!("{}{}", if item.mention { "@ " } else { "PM " }, item.title);
+                        let label = format!("{title}\n{}", item.preview);
+                        let response = super::widgets::list_row_at_height(
+                            ui,
+                            height,
+                            !item.read,
+                            &label,
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.spacing_mut().interact_size.y = line;
+                                    ui.add_space(4.0);
+                                    super::widgets::truncated(ui, egui::RichText::new(&title));
+                                    super::widgets::truncated(
+                                        ui,
+                                        egui::RichText::new(&item.preview),
+                                    );
+                                });
+                            },
                         );
-                        if ui.selectable_label(!item.read, label).clicked() {
+                        if response.gained_focus() {
+                            response.scroll_to_me(None);
+                        }
+                        if response.on_hover_text(&item.preview).clicked() {
                             item.read = true;
                             navigate = Some(item.reference.clone());
                         }
-                    }
-                });
+                    },
+                );
             });
         self.activity.open = open;
         if let Some(reference) = navigate {

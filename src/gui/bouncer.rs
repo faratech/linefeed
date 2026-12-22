@@ -274,19 +274,10 @@ impl Session {
         else {
             return;
         };
-        if binding.provider == BouncerProvider::Soju {
-            if self.enabled_caps.contains("soju.im/bouncer-networks") {
-                self.send_command(crate::irc::IrcCommand::Raw("BOUNCER LISTNETWORKS".into()));
-            }
-        } else if self.logging_load_history
-            && self.enabled_caps.contains("znc.in/playback")
-            && !self.chathistory_enabled
+        if binding.provider == BouncerProvider::Soju
+            && self.enabled_caps.contains("soju.im/bouncer-networks")
         {
-            self.send_command(crate::irc::IrcCommand::Privmsg(
-                "*playback".into(),
-                "PLAY *".into(),
-            ));
-            self.add_server_message(ChatMessage::system("Loading ZNC playback"));
+            self.send_command(crate::irc::IrcCommand::Raw("BOUNCER LISTNETWORKS".into()));
         }
     }
 }

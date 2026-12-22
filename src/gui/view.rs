@@ -255,23 +255,16 @@ impl Session {
             (people_label(channel.users().len()), hover)
         });
         let mut toggle_people = false;
+        let mut people_button = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 controls(ui);
                 if let Some((label, hover)) = &people {
+                    let button = super::widgets::window_button(ui, label).on_hover_text(hover);
                     if popup {
-                        ui.menu_button(RichText::new(label).small(), |ui| {
-                            ui.set_width(200.0);
-                            ui.set_max_height((ui.ctx().content_rect().height() * 0.55).max(80.0));
-                            self.draw_user_list(ui, &name);
-                        })
-                        .response
-                        .on_hover_text(hover);
-                    } else if super::widgets::window_button(ui, label)
-                        .on_hover_text(hover)
-                        .clicked()
-                    {
+                        people_button = Some(button);
+                    } else if button.clicked() {
                         toggle_people = true;
                     }
                 }
@@ -300,7 +293,68 @@ impl Session {
         if toggle_people {
             self.people_hidden = Some(self.people_visible(narrow));
         }
+        if let Some(button) = people_button {
+            self.draw_people_overlay(ui, &button, &name);
+        }
         ui.separator();
+    }
+
+    /// The people list of a window too narrow to set it beside the messages.
+    /// Not a popup: egui keeps one popup open at a time, so a list in one
+    /// would close as soon as one of its rows opened a menu (#434).
+    fn draw_people_overlay(&mut self, ui: &mut egui::Ui, button: &egui::Response, name: &str) {
+        let id = ui.scope_id().with(("people_overlay", self.id, name));
+        // Kept as the pass it was last open in: a list that has been off
+        // screen, behind another conversation say, does not come back open.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut open = ui
+            .data(|data| data.get_temp::<u64>(id))
+            .and_then(|last| pass.checked_sub(last))
+            .is_some_and(|passes| passes <= 1);
+        if button.clicked() {
+            open = !open;
+        }
+        if open {
+            let ctx = ui.ctx().clone();
+            // Asked before the list is drawn: a click or Escape that an open
+            // row menu uses must not close the list as well.
+            let menu_open = egui::Popup::is_any_open(&ctx);
+            let viewing = self.current_conversation;
+            let height = (ctx.content_rect().height() * 0.55).max(80.0);
+            let area = egui::Area::new(id.with("area"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(button.rect.right_bottom())
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(200.0);
+                        ui.set_height(height);
+                        self.draw_user_list(ui, name);
+                    });
+                });
+            let outside = !menu_open
+                && !button.clicked()
+                && ctx.input(|input| {
+                    input.pointer.any_click()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|at| !area.response.rect.contains(at))
+                });
+            let escape = !menu_open && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            // Opening a query from the list has done what it was open for.
+            open = !outside && !escape && self.current_conversation == viewing;
+            if !open {
+                ctx.request_repaint();
+            }
+        }
+        ui.data_mut(|data| {
+            if open {
+                data.insert_temp(id, pass);
+            } else {
+                data.remove::<u64>(id);
+            }
+        });
     }
 
     fn draw_user_list(&mut self, ui: &mut egui::Ui, channel_name: &str) {
@@ -322,123 +376,134 @@ impl Session {
             let row_height = super::theme::metrics(ui.ctx()).list_height(ui, true);
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.spacing_mut().interact_size.y = row_height;
-            ScrollArea::vertical()
+            let area = ScrollArea::vertical()
                 .id_salt(("user_list", self.id, self.current_conversation))
-                .auto_shrink([false, false])
-                .show_rows(ui, row_height, rows.len(), |ui, row_range| {
-                    for row in &rows[row_range] {
-                        let user = match row {
-                            super::types::PeopleRow::Group { label, count } => {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), row_height),
-                                    egui::Sense::hover(),
-                                );
-                                let mut heading = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                );
-                                super::widgets::section_label(
-                                    &mut heading,
-                                    &format!("{label} · {count}"),
-                                );
-                                continue;
-                            }
-                            super::types::PeopleRow::Person(position) => {
-                                let Some(user) = channel.users().get(*position) else {
-                                    continue;
-                                };
-                                user
-                            }
-                        };
-                        let nick = &user.nick;
-                        let is_selected = current_selected.as_ref() == Some(nick);
-                        let is_away = user.is_away();
-                        let note = match (is_away, user.bot) {
-                            (true, true) => "away, bot",
-                            (true, false) => "away",
-                            (false, true) => "bot",
-                            (false, false) => "",
-                        };
-                        let response = super::widgets::list_row_at_height(
-                            ui,
-                            row_height,
-                            is_selected,
-                            nick,
-                            |ui| {
-                                // Away is a ring, present a filled dot: told
-                                // apart by shape, not by colour alone.
-                                let dot = if is_away {
-                                    palette.faint
-                                } else {
-                                    palette.online
-                                };
-                                super::widgets::dot(ui, dot, !is_away);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !note.is_empty() {
-                                            ui.label(
-                                                RichText::new(note).small().color(palette.faint),
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                let color = if is_away {
-                                                    palette.faint
-                                                } else {
-                                                    palette.text
-                                                };
-                                                super::widgets::truncated(
-                                                    ui,
-                                                    RichText::new(nick).color(color),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            },
+                .auto_shrink([false, false]);
+            // The arrow keys walk the list, however long. Tab leaves it: the
+            // composer comes next, and must not be hundreds of rows away.
+            let focus_id = ui.scope_id().with("focused_person");
+            let focused: Option<(egui::Id, usize)> = ui.data(|data| data.get_temp(focus_id));
+            let mut now_focused = None;
+            let leaving = focused.filter(|(id, _)| {
+                ui.memory(|memory| memory.has_focus(*id))
+                    && ui.input(|input| input.key_pressed(egui::Key::Tab))
+            });
+            super::widgets::virtual_rows(area, ui, row_height, rows.len(), |ui, row| {
+                let user = match &rows[row] {
+                    super::types::PeopleRow::Group { label, count } => {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), row_height),
+                            egui::Sense::hover(),
                         );
-                        if let Some(away_msg) = &user.away {
-                            response
-                                .clone()
-                                .on_hover_text(format!("Away: {}", away_msg));
-                        }
-                        if response.clicked() {
-                            new_selected = Some(nick.clone());
-                        }
-                        if response.double_clicked() {
-                            pm_to_open = Some(nick.clone());
-                        }
-                        let nick_clone = nick.clone();
-                        let chan_clone = channel_name.to_string();
-                        response.context_menu(|ui| {
-                            if ui.button("Private Message").clicked() {
-                                pm_to_open = Some(nick_clone.clone());
-                                ui.close();
+                        let mut heading = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        super::widgets::section_label(&mut heading, &format!("{label} · {count}"));
+                        return;
+                    }
+                    super::types::PeopleRow::Person(position) => {
+                        let Some(user) = channel.users().get(*position) else {
+                            return;
+                        };
+                        user
+                    }
+                };
+                let nick = &user.nick;
+                let is_selected = current_selected.as_ref() == Some(nick);
+                let is_away = user.is_away();
+                let note = match (is_away, user.bot) {
+                    (true, true) => "away, bot",
+                    (true, false) => "away",
+                    (false, true) => "bot",
+                    (false, false) => "",
+                };
+                let response = super::widgets::list_row_sensing(
+                    ui,
+                    row_height,
+                    is_selected,
+                    nick,
+                    if leaving.is_none_or(|(_, at)| at == row) {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::CLICK
+                    },
+                    |ui| {
+                        // Away is a ring, present a filled dot: told
+                        // apart by shape, not by colour alone.
+                        let dot = if is_away {
+                            palette.faint
+                        } else {
+                            palette.online
+                        };
+                        super::widgets::dot(ui, dot, !is_away);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !note.is_empty() {
+                                ui.label(RichText::new(note).small().color(palette.faint));
                             }
-                            if ui.button("WHOIS").clicked() {
-                                whois_nick = Some(nick_clone.clone());
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Op (+o)").clicked() {
-                                op_nick = Some((chan_clone.clone(), nick_clone.clone()));
-                                ui.close();
-                            }
-                            if ui.button("Voice (+v)").clicked() {
-                                voice_nick = Some((chan_clone.clone(), nick_clone.clone()));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Kick").clicked() {
-                                kick_nick = Some((chan_clone.clone(), nick_clone.clone()));
-                                ui.close();
-                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let color = if is_away { palette.faint } else { palette.text };
+                                    super::widgets::truncated(ui, RichText::new(nick).color(color));
+                                },
+                            );
                         });
+                    },
+                );
+                if let Some(away_msg) = &user.away {
+                    response
+                        .clone()
+                        .on_hover_text(format!("Away: {}", away_msg));
+                }
+                if response.has_focus() {
+                    // Not `gained_focus`: egui moves focus for an arrow key too
+                    // late for it to be seen.
+                    if focused.is_none_or(|(id, _)| id != response.id) {
+                        response.scroll_to_me(None);
+                    }
+                    now_focused = Some((response.id, row));
+                }
+                if response.clicked() {
+                    new_selected = Some(nick.clone());
+                }
+                if response.double_clicked() {
+                    pm_to_open = Some(nick.clone());
+                }
+                let nick_clone = nick.clone();
+                let chan_clone = channel_name.to_string();
+                response.context_menu(|ui| {
+                    if ui.button("Private Message").clicked() {
+                        pm_to_open = Some(nick_clone.clone());
+                        ui.close();
+                    }
+                    if ui.button("WHOIS").clicked() {
+                        whois_nick = Some(nick_clone.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Op (+o)").clicked() {
+                        op_nick = Some((chan_clone.clone(), nick_clone.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Voice (+v)").clicked() {
+                        voice_nick = Some((chan_clone.clone(), nick_clone.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Kick").clicked() {
+                        kick_nick = Some((chan_clone.clone(), nick_clone.clone()));
+                        ui.close();
                     }
                 });
+            });
+            ui.data_mut(|data| match now_focused {
+                Some(now) => {
+                    data.insert_temp(focus_id, now);
+                }
+                None => data.remove::<(egui::Id, usize)>(focus_id),
+            });
             self.selected_user = new_selected;
         }
 
@@ -492,7 +557,7 @@ impl Session {
         state.store(ctx, id);
     }
 
-    fn draw_input_row(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_input_row(&mut self, ui: &mut egui::Ui) {
         let input_before = self.input_text.clone();
         let mut send = false;
         let mut insert = None;
@@ -510,18 +575,25 @@ impl Session {
                         .map(|at| &channel.messages[at])
                 })
                 .map(|message| {
-                    format!(
-                        "{}: {}",
-                        message.sender,
-                        super::truncate_chars(&message.content, 100)
-                    )
+                    let text = super::formatting::strip_irc_formatting(&message.content)
+                        .replace('\n', " ");
+                    format!("{}: {}", message.sender, super::truncate_chars(&text, 100))
                 })
                 .unwrap_or_else(|| "Message unavailable locally".into());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Replying to {preview}")).small());
-                if ui.small_button("Cancel reply").clicked() {
-                    self.composer.reply_to = None;
-                }
+            // One line: the button takes its room first and the quote is cut
+            // to what is left.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Cancel reply").clicked() {
+                        self.composer.reply_to = None;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        super::widgets::truncated(
+                            ui,
+                            RichText::new(format!("Replying to {preview}")).small(),
+                        );
+                    });
+                });
             });
         }
         let palette = super::theme::palette(ui.ctx());

@@ -419,6 +419,17 @@ impl ConnectionLifecycle {
     }
 }
 
+/// Longest a network event waits to be drawn. Everything that arrives within
+/// it shares one frame, so a busy network does not set the frame rate (#468).
+const NETWORK_WAKE_DELAY: Duration = Duration::from_millis(33);
+
+/// Ask for a frame on behalf of a connection worker. egui keeps the earliest
+/// of the pending deadlines and forgets them when a frame starts, so a later
+/// event always schedules another; input still repaints at once.
+fn wake_for_network(ctx: &egui::Context) {
+    ctx.request_repaint_after_for(NETWORK_WAKE_DELAY, egui::ViewportId::ROOT);
+}
+
 impl Session {
     pub(super) fn drain_connection_events(&mut self) {
         let events: Vec<_> = match &self.connection.phase {
@@ -693,7 +704,7 @@ impl Session {
                     let _ = event_tx.send(event);
                 }));
                 let wake_ctx = ctx.clone();
-                client.set_wake_callback(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+                client.set_wake_callback(std::sync::Arc::new(move || wake_for_network(&wake_ctx)));
                 if let Err(error) = client.connect(msg_tx.clone(), cmd_rx).await {
                     let _ = msg_tx
                         .send(IrcMessage {
@@ -921,6 +932,42 @@ pub(crate) mod tests {
     use super::*;
     use crate::gui::Settings;
 
+    /// #468: a burst of network events asks for one delayed frame, and the
+    /// next event after a frame asks again.
+    #[test]
+    fn network_wakeups_share_one_delayed_frame() {
+        let ctx = egui::Context::default();
+        let frame = || {
+            // Nothing paints here, so the font atlas upload is discarded.
+            ctx.run_ui(Default::default(), |_| {})
+                .textures_delta
+                .clear();
+        };
+        for _ in 0..4 {
+            frame();
+        }
+        let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+        let take = || std::mem::take(&mut *delays.lock().unwrap());
+        let burst = || {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || (0..1000).for_each(|_| super::wake_for_network(&ctx)))
+                .join()
+                .unwrap();
+        };
+
+        burst();
+        assert_eq!(take(), [super::NETWORK_WAKE_DELAY]);
+        frame();
+        take();
+        burst();
+        assert_eq!(take(), [super::NETWORK_WAKE_DELAY]);
+        // An immediate request (input, a lost connection) still comes first.
+        ctx.request_repaint();
+        assert_eq!(take(), [Duration::ZERO]);
+    }
+
     #[test]
     fn background_tick_observes_finished_connection_threads() {
         let handle = std::thread::spawn(|| {});
@@ -1138,7 +1185,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_server_push_requests_an_immediate_repaint() {
+    fn a_server_push_requests_a_prompt_repaint() {
         use std::io::{BufRead, Write};
         // Registration, then one post-registration push.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1189,8 +1236,8 @@ pub(crate) mod tests {
         }
         let delays: Vec<_> = std::iter::from_fn(|| delay_rx.try_recv().ok()).collect();
         assert!(
-            delays.iter().any(|delay| delay.is_zero()),
-            "no immediate repaint was requested for the push: {delays:?}"
+            delays.iter().any(|delay| *delay <= NETWORK_WAKE_DELAY),
+            "no prompt repaint was requested for the push: {delays:?}"
         );
 
         // Cleanup: disconnect so the worker ends instead of lingering.

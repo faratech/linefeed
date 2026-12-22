@@ -1114,17 +1114,7 @@ impl App {
             let Some(input) = job.input.take() else {
                 continue;
             };
-            let agent = ureq::Agent::config_builder()
-                .tls_config(
-                    ureq::tls::TlsConfig::builder()
-                        .provider(ureq::tls::TlsProvider::NativeTls)
-                        .build(),
-                )
-                .https_only(true)
-                .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(300)))
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_recv_response(Some(Duration::from_secs(30)))
+            let agent = upload_agent_config(UPLOAD_STALL, UPLOAD_RESPONSE)
                 .build()
                 .new_agent();
             job.agent = Some(agent.clone());
@@ -1180,6 +1170,8 @@ impl App {
         egui::Window::new("File sharing")
             // Retain the existing window's identity when changing its title.
             .id(egui::Id::unique("File transfers"))
+            // Above the chat window that is raised every frame (#435).
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .default_size(egui::vec2(470.0, 280.0))
             .show(ctx, |ui| {
@@ -1282,6 +1274,34 @@ impl<R: Read> Read for ProgressReader<R> {
         Ok(read)
     }
 }
+/// A transfer may take as long as it needs while data moves; only this much
+/// silence on one write ends it (#433).
+const UPLOAD_STALL: Duration = Duration::from_secs(60);
+/// The wait for the reply starts when the last of the body is handed to the
+/// kernel, which on a slow link still has megabytes of it to send. ureq caps
+/// that wait by the per-read limit too, so both use this.
+const UPLOAD_RESPONSE: Duration = Duration::from_secs(120);
+
+fn upload_agent_config(
+    stall: Duration,
+    response: Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_write(Some(stall))
+        .timeout_per_read(Some(response))
+        .timeout_recv_response(Some(response))
+        .timeout_recv_body(Some(response))
+}
+
 fn perform_upload(
     agent: ureq::Agent,
     provider: Provider,
@@ -1606,6 +1626,103 @@ mod tests {
         );
         assert_eq!(body, b"hello");
         assert_eq!(bytes.load(Ordering::Relaxed), 5);
+    }
+
+    /// Answers the OPTIONS probe, then takes the POST body in `pace`d pieces.
+    /// `None` stops reading after the headers, like a stalled transfer.
+    fn paced_filehost(pace: Option<Duration>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for post in [false, true] {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut size = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.is_empty() {
+                        return;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        size = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let reply = if !post {
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                } else {
+                    let Some(pace) = pace else {
+                        std::thread::sleep(Duration::from_secs(30));
+                        return;
+                    };
+                    let mut piece = vec![0; 512 * 1024];
+                    while size > 0 {
+                        std::thread::sleep(pace);
+                        let take = piece.len().min(size);
+                        if reader.read_exact(&mut piece[..take]).is_err() {
+                            return;
+                        }
+                        size -= take;
+                    }
+                    "HTTP/1.1 201 Created\r\nLocation: https://cdn.example/big\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                if reader.get_mut().write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        url
+    }
+
+    /// Far more than the socket buffers hold, so the transfer really is paced.
+    fn upload_big_file(url: String) -> Result<String, String> {
+        const SIZE: usize = 24 * 1024 * 1024;
+        let agent = upload_agent_config(Duration::from_secs(1), Duration::from_secs(8))
+            .https_only(false)
+            .proxy(None)
+            .build()
+            .new_agent();
+        perform_filehost_request(
+            agent,
+            Provider {
+                url,
+                auth: UploadAuth::None,
+                max_bytes: SIZE as u64,
+            },
+            "big.bin",
+            UploadBody {
+                reader: Box::new(Cursor::new(vec![7u8; SIZE])),
+                size: SIZE as u64,
+                mime: "application/octet-stream".into(),
+            },
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    #[test]
+    fn a_slow_upload_that_keeps_moving_is_not_timed_out() {
+        // Three seconds in all, against a one second limit on silence (#433).
+        let url = paced_filehost(Some(Duration::from_millis(60)));
+        let started = Instant::now();
+        assert_eq!(upload_big_file(url).unwrap(), "https://cdn.example/big");
+        assert!(started.elapsed() > Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_stalled_upload_times_out() {
+        let url = paced_filehost(None);
+        let started = Instant::now();
+        assert!(upload_big_file(url).unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

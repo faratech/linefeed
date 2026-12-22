@@ -1,6 +1,7 @@
 //! Custom Windows system tray implementation using Win32 APIs directly.
 //! Replaces the tray-icon crate for full control over behavior.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -100,6 +101,21 @@ fn find_main_window() -> Option<HWND> {
     }
 }
 
+/// Ask the event loop for a frame. The tray runs on its own thread and only
+/// sets flags, and an idle window draws nothing on its own (#467).
+static WAKE: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+/// Let the tray wake the window it belongs to.
+pub fn set_wake_context(ctx: &eframe::egui::Context) {
+    let _ = WAKE.set(ctx.clone());
+}
+
+fn wake() {
+    if let Some(ctx) = WAKE.get() {
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    }
+}
+
 pub fn show_window() {
     WINDOW_HIDDEN.store(false, Ordering::SeqCst);
     HIDE_POSTED_AT.store(0, Ordering::SeqCst);
@@ -119,6 +135,9 @@ pub fn show_window() {
     } else {
         tracing::warn!("Could not find window to show");
     }
+    // Last, so that the frame sees the restored window. Focus alone does not
+    // wake a window that already had it.
+    wake();
 }
 
 pub fn hide_window() {
@@ -250,10 +269,22 @@ fn find_tray_window() -> Option<HWND> {
 /// Send a message to an existing instance to show its window
 /// This is used when a second instance detects the first is already running
 pub fn activate_existing_instance() {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SendMessageW};
 
     if let Some(hwnd) = find_tray_window() {
         unsafe {
+            // Windows lets a background process only flash its taskbar button.
+            // This process was just launched by the user, so it may take the
+            // foreground and can pass that on to the running instance, which
+            // then raises its window (#456). The send is synchronous, so no
+            // input can revoke the grant before it is used.
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0
+                && let Err(error) = AllowSetForegroundWindow(pid)
+            {
+                tracing::debug!("Could not pass on foreground rights: {error}");
+            }
             // Send our custom show message
             SendMessageW(hwnd, WM_SHOW_WINDOW, Some(WPARAM(0)), Some(LPARAM(0)));
         }

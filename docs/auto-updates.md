@@ -52,6 +52,15 @@ starts successfully. Explicit restart waits up to 60 seconds for startup and
 restores the old executable if startup fails. Failed versions are not retried
 automatically; a manual restart may retry them.
 
+Replacing the executable, in either direction, is retried for 15 seconds, since
+antivirus software can briefly hold a new program open. If the previous version
+still cannot be restored, the failed version is recorded and reported, the
+journal and backup are kept, and each later start tries again before doing
+anything else with the update; restart Linefeed once more after it succeeds.
+Until then installation stays disabled. This needs the new version to run far
+enough to start the updater; otherwise restore the backup by hand as described
+below.
+
 A journal left behind by a manual or package-manager upgrade, or recorded for
 paths that have since moved, holds nothing to recover once its update is
 `Staged`, `Healthy`, or rolled back, and is discarded on the next launch. If
