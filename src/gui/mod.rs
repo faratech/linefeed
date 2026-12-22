@@ -9439,6 +9439,7 @@ impl Session {
         let mut first_fraction = 0.0;
         let pending_offset = self.timeline.borrow_mut().pending_offset.take();
         let held = std::mem::take(&mut self.timeline.borrow_mut().held);
+        let held_in = self.timeline.borrow().held_in;
         let mut now_held = Vec::new();
         // How far the rows on screen moved within the content since last time.
         let mut shift = None;
@@ -9637,8 +9638,10 @@ impl Session {
                             // The words are widgets of their own, selectable,
                             // so the row hears a right click only on its blank
                             // parts: ask where the pointer is instead (#439).
-                            let asked = response.container_contains_pointer()
-                                && rows_ui.input(|input| input.pointer.secondary_clicked());
+                            // The row's own answer includes a long touch.
+                            let asked = response.secondary_clicked()
+                                || response.container_contains_pointer()
+                                    && rows_ui.input(|input| input.pointer.secondary_clicked());
                             let open = if asked {
                                 Some(egui::SetOpenCommand::Bool(true))
                             } else if response.clicked() {
@@ -9711,11 +9714,14 @@ impl Session {
         // this frame's scrolling ended leaves the wheel, dragging and paging
         // untouched. At the bottom, egui follows the newest row itself.
         let correction = shift
-            .filter(|shift: &f32| !stick && reveal_offset.is_none() && shift.abs() > 0.5)
+            .filter(|shift: &f32| {
+                held_in == Some(output.id) && !stick && reveal_offset.is_none() && shift.abs() > 0.5
+            })
             .map(|shift| (output.state.clamped_offset().y + shift).max(0.0));
         {
             let mut timeline = self.timeline.borrow_mut();
             timeline.held = now_held;
+            timeline.held_in = Some(output.id);
             timeline.scroll_offset = output.state.clamped_offset().y;
             timeline.viewport_height = output.inner_rect.height();
             timeline.max_offset = (output.content_size.y - timeline.viewport_height).max(0.0);

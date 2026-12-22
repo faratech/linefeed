@@ -304,7 +304,12 @@ impl Session {
     /// would close as soon as one of its rows opened a menu (#434).
     fn draw_people_overlay(&mut self, ui: &mut egui::Ui, button: &egui::Response, name: &str) {
         let id = ui.scope_id().with(("people_overlay", self.id, name));
-        let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+        // Kept as the pass it was last open in: a list that has been off
+        // screen, behind another conversation say, does not come back open.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut open = ui
+            .data(|data| data.get_temp::<u64>(id))
+            .is_some_and(|last| pass.saturating_sub(last) <= 1);
         if button.clicked() {
             open = !open;
         }
@@ -342,7 +347,13 @@ impl Session {
                 ctx.request_repaint();
             }
         }
-        ui.data_mut(|data| data.insert_temp(id, open));
+        ui.data_mut(|data| {
+            if open {
+                data.insert_temp(id, pass);
+            } else {
+                data.remove::<u64>(id);
+            }
+        });
     }
 
     fn draw_user_list(&mut self, ui: &mut egui::Ui, channel_name: &str) {

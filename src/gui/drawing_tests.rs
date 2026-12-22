@@ -263,6 +263,44 @@ fn the_reading_position_holds_while_rows_above_it_change() {
     }
 }
 
+/// Maximized, floating and detached, a window scrolls each on its own: rows
+/// that wrap differently in one must not move the others.
+#[test]
+fn the_reading_position_survives_switching_layouts() {
+    let mut app = session();
+    open(&mut app, chatter(0..300));
+    let ctx = egui::Context::default();
+    let draw = |app: &mut Session, name: &str, width: f32| {
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.push_id(name, |ui| {
+                    ui.set_width(width);
+                    app.draw_scrollback(ui, 550.0);
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+    };
+    let mut start = Vec::new();
+    for (name, width, part) in [("maximized", 900.0, 0.5), ("floating", 420.0, 0.3)] {
+        draw(&mut app, name, width);
+        {
+            let mut timeline = app.timeline.borrow_mut();
+            timeline.pending_offset = Some(timeline.max_offset * part);
+            timeline.anchor.get_or_insert_default().at_bottom = false;
+        }
+        draw(&mut app, name, width);
+        start.push(reading(&app));
+    }
+    for round in 0..5 {
+        draw(&mut app, "maximized", 900.0);
+        assert_held(&app, &start[0], &format!("maximized, round {round}"));
+        draw(&mut app, "floating", 420.0);
+        assert_held(&app, &start[1], &format!("floating, round {round}"));
+    }
+}
+
 #[test]
 fn holding_the_position_does_not_swallow_scrolling() {
     let mut app = session();
@@ -611,6 +649,49 @@ fn a_right_click_anywhere_on_a_message_opens_its_menu() {
     );
 }
 
+/// A touch screen has no right button: pressing and holding opens the menu.
+#[test]
+fn a_long_touch_on_a_message_opens_its_menu() {
+    let mut app = session();
+    open(&mut app, vec![said("alice", "plain words here")]);
+    let ctx = egui::Context::default();
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+    let at = rect_of(&shown, "plain words here").center() + egui::vec2(300.0, 0.0);
+    let touch = |phase| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos: at,
+        force: None,
+    };
+    let mut events = vec![
+        touch(egui::TouchPhase::Start),
+        egui::Event::PointerMoved(at),
+        button(at, egui::PointerButton::Primary, true),
+    ];
+    let mut opened = false;
+    for step in 0..20 {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(100.0 + f64::from(step) * 0.1),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| scrollback(&mut app, ui));
+            },
+        )
+        .textures_delta
+        .clear();
+        opened |= egui::Popup::is_any_open(&ctx);
+    }
+    assert!(opened, "holding a message opened no menu");
+}
+
 fn window(app: &mut Session, ui: &mut egui::Ui) {
     app.draw_target(ui, "network", &mut |_| {});
 }
@@ -791,4 +872,17 @@ fn arrows_walk_the_whole_people_list_and_tab_leaves_it() {
         ctx.memory(|memory| memory.focused()).is_some() && !in_list(),
         "Tab did not leave the list"
     );
+}
+
+#[test]
+fn the_narrow_people_list_does_not_reopen_on_its_own() {
+    let (mut app, ctx, _rx) = narrow_people();
+    app.conversations
+        .insert("#other".to_string(), Channel::new());
+    app.select_target("#other");
+    painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    app.select_target("#chan");
+    painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    let shown = painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    assert!(!on_screen(&shown, "zed"), "the list opened by itself");
 }
