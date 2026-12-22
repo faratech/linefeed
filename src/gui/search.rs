@@ -35,7 +35,8 @@ impl SearchUi {
         self.open || self.context.is_some()
     }
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.pending || self.context_pending || self.changed.is_some()
+        // `indexing` as last seen: one more tick notices that it finished.
+        self.pending || self.context_pending || self.changed.is_some() || self.indexing
     }
 }
 
@@ -381,6 +382,8 @@ impl App {
             let mut reveal = None;
             let mut next = false;
             egui::Window::new("History search")
+                // Above the chat window that is raised every frame (#435).
+                .order(egui::Order::Foreground)
                 .open(&mut open)
                 .default_size(egui::vec2(680.0, 500.0))
                 .max_size(
@@ -557,6 +560,8 @@ impl App {
             let mut reveal_parent = None;
             let reference = reference.clone();
             egui::Window::new("Historical context")
+                // Above the chat window that is raised every frame (#435).
+                .order(egui::Order::Foreground)
                 .open(&mut open)
                 .default_size(egui::vec2(700.0, 460.0))
                 .max_size(

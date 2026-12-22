@@ -1429,21 +1429,52 @@ impl Session {
                     egui::CollapsingHeader::new(format!("Users ({})", ch.users().len()))
                         .id_salt("channel_info_users")
                         .show(ui, |ui| {
-                            ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for user in ch.users() {
-                                        let prefix = user.prefix();
-                                        let state = match (user.is_away(), user.bot) {
-                                            (true, true) => " (away, bot)",
-                                            (true, false) => " (away)",
-                                            (false, true) => " (bot)",
-                                            (false, false) => "",
-                                        };
-                                        let display = format!("{prefix}{}{state}", user.nick);
-                                        ui.label(&display);
-                                    }
-                                });
-                            });
+                            // Fixed-width cells in equal rows, so that only
+                            // the rows in view are laid out (#470).
+                            let users = ch.users();
+                            let height = ui
+                                .spacing()
+                                .interact_size
+                                .y
+                                .max(ui.text_style_height(&egui::TextStyle::Body));
+                            let width = ui.available_width().min(170.0);
+                            let columns = ((ui.available_width()
+                                / (width + ui.spacing().item_spacing.x))
+                                as usize)
+                                .max(1);
+                            super::widgets::virtual_rows(
+                                ScrollArea::vertical()
+                                    .max_height(150.0)
+                                    .auto_shrink([false, true]),
+                                ui,
+                                height,
+                                users.len().div_ceil(columns),
+                                |ui, row| {
+                                    ui.horizontal(|ui| {
+                                        for user in users.iter().skip(row * columns).take(columns) {
+                                            let prefix = user.prefix();
+                                            let state = match (user.is_away(), user.bot) {
+                                                (true, true) => " (away, bot)",
+                                                (true, false) => " (away)",
+                                                (false, true) => " (bot)",
+                                                (false, false) => "",
+                                            };
+                                            let display = format!("{prefix}{}{state}", user.nick);
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(width, height),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(width);
+                                                    super::widgets::truncated(
+                                                        ui,
+                                                        RichText::new(display),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                },
+                            );
                         });
                 } else {
                     ui.label("Channel not found");

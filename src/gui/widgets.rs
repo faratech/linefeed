@@ -182,6 +182,39 @@ pub(crate) fn list_row_at_height(
     response
 }
 
+/// `ScrollArea::show_rows` for rows that take keyboard focus. Only the rows
+/// in view are built, however long the list is (#470), and one more on each
+/// side so that Tab can step past either edge. A row's widgets keep their
+/// ids, and so their focus, wherever it scrolls to: `show_rows` counts one
+/// id per row, which a row drawn with a child `Ui` overruns.
+pub(crate) fn virtual_rows(
+    area: egui::ScrollArea,
+    ui: &mut egui::Ui,
+    row_height: f32,
+    rows: usize,
+    mut add: impl FnMut(&mut egui::Ui, usize),
+) {
+    area.show_viewport(ui, |ui, viewport| {
+        let spacing = ui.spacing().item_spacing.y;
+        let pitch = row_height + spacing;
+        ui.set_height((pitch * rows as f32 - spacing).max(0.0));
+        let first = ((viewport.min.y / pitch).floor().max(0.0) as usize)
+            .saturating_sub(1)
+            .min(rows);
+        let last = ((viewport.max.y / pitch).ceil().max(0.0) as usize + 1).min(rows);
+        let content = ui.max_rect();
+        let base = ui.scope_id();
+        for row in first..last {
+            let top = content.top() + row as f32 * pitch;
+            let rect = egui::Rect::from_x_y_ranges(content.x_range(), top..=top + row_height);
+            let id = base.with(("virtual_row", row));
+            ui.scope_builder(egui::UiBuilder::new().scope_id(id).max_rect(rect), |ui| {
+                add(ui, row)
+            });
+        }
+    });
+}
+
 /// Widest a chip's text is drawn before it is cut with an ellipsis.
 pub(crate) const CHIP_MAX_TEXT: f32 = 220.0;
 
@@ -529,6 +562,66 @@ mod tests {
             matches!(shape, egui::Shape::Rect(rect)
                 if rect.stroke.color == accent && rect.stroke.width == 2.0)
         })
+    }
+
+    #[test]
+    fn keyboard_focus_steps_past_both_edges_of_a_virtual_list() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &DisplayPrefs::default());
+        // One frame, as a list draws itself: the focused row and how many
+        // rows were built.
+        let pass = |events: Vec<egui::Event>| {
+            let mut focused = None;
+            let mut built = 0;
+            frame(&ctx, events, |ui| {
+                let area = egui::ScrollArea::vertical().max_height(100.0);
+                virtual_rows(area, ui, 20.0, 1000, |ui, row| {
+                    built += 1;
+                    let response = list_row_at_height(ui, 20.0, false, "row", |_| {});
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    if response.has_focus() {
+                        focused = Some(row);
+                    }
+                });
+            });
+            (focused, built)
+        };
+        let press = |shift: bool| {
+            let tab = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if shift {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            };
+            let (mut focused, mut built) = pass(vec![tab]);
+            // Let the scroll settle before the next key.
+            for _ in 0..20 {
+                let (row, rows) = pass(Vec::new());
+                focused = row.or(focused);
+                built = built.max(rows);
+            }
+            (focused, built)
+        };
+        let mut last = None;
+        for _ in 0..30 {
+            let (row, built) = press(false);
+            assert!(built < 20, "{built} rows built");
+            last = row.or(last);
+        }
+        let down = last.expect("a row took focus");
+        assert!(down >= 20, "Tab stopped at row {down}");
+        for _ in 0..15 {
+            last = press(true).0.or(last);
+        }
+        let up = last.unwrap();
+        assert!(up + 10 <= down, "Shift+Tab stopped at row {up} from {down}");
     }
 
     #[test]

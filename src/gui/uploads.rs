@@ -1180,6 +1180,8 @@ impl App {
         egui::Window::new("File sharing")
             // Retain the existing window's identity when changing its title.
             .id(egui::Id::unique("File transfers"))
+            // Above the chat window that is raised every frame (#435).
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .default_size(egui::vec2(470.0, 280.0))
             .show(ctx, |ui| {
