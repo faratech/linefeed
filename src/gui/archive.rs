@@ -4,7 +4,7 @@ use super::ChatMessage;
 use super::identity::{ConversationKey, LogicalNetworkKey, MessageRef};
 use super::logging::{LogSpan, file_generation, line_digest, line_record_id};
 use base64::Engine;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1532,7 +1532,11 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,
           conversation TEXT NOT NULL, network TEXT NOT NULL, target TEXT NOT NULL, sender_fold TEXT NOT NULL,
           body_fold TEXT NOT NULL, occurred INTEGER, msgid TEXT, data TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS conversation_order ON records(conversation,occurred);
+        -- History is ordered by time with unknown first; these match TIME (#461).
+        DROP INDEX IF EXISTS conversation_order;
+        CREATE INDEX IF NOT EXISTS record_time ON records({TIME});
+        CREATE INDEX IF NOT EXISTS network_time ON records(network,{TIME});
+        CREATE INDEX IF NOT EXISTS conversation_time ON records(conversation,{TIME});
         CREATE UNIQUE INDEX IF NOT EXISTS server_identity ON records(conversation,msgid) WHERE msgid IS NOT NULL;
         {SEARCH_TABLE}
         CREATE TABLE IF NOT EXISTS tombstones(conversation TEXT NOT NULL,msgid TEXT NOT NULL,PRIMARY KEY(conversation,msgid));
@@ -2022,6 +2026,103 @@ impl Drop for QueryProgress<'_> {
     }
 }
 
+/// The key history is ordered and paged by. Queries must spell it as the
+/// time indexes do, or SQLite sorts every row instead of walking one (#461).
+const TIME: &str = "coalesce(occurred,-9223372036854775808)";
+
+/// The statement for one page of results, holding only the filters in use so
+/// that the indexes can serve them.
+fn search_sql(query: &SearchQuery) -> Result<(String, Vec<Value>), String> {
+    let text = query.text.to_lowercase();
+    let mut values = Vec::new();
+    let mut bind = |value: Value| {
+        values.push(value);
+        format!("?{}", values.len())
+    };
+    // The trigram index needs three characters. It drives the join: probing
+    // it once per row in time order would be far slower for a rare term.
+    let use_fts = text.chars().count() >= 3;
+    let mut sql = format!(
+        "SELECT r.data,{TIME},r.rowid FROM {} WHERE r.deleted=0",
+        if use_fts {
+            "record_search CROSS JOIN records r ON r.rowid=record_search.rowid"
+        } else {
+            "records r"
+        }
+    );
+    if use_fts {
+        let phrase = format!("\"{}\"", text.replace('"', "\"\""));
+        sql += &format!(" AND record_search MATCH {}", bind(phrase.into()));
+    } else if !text.is_empty() {
+        let needle = bind(text.into());
+        sql += &format!(" AND (instr(r.body_fold,{needle})>0 OR instr(r.sender_fold,{needle})>0)");
+    }
+    if let Some(network) = &query.network {
+        sql += &format!(" AND r.network={}", bind(network.storage_key().into()));
+    }
+    if let Some(target) = query.target.as_ref().filter(|target| !target.is_empty()) {
+        if let Some(network) = &query.network
+            && query.target_also.is_empty()
+        {
+            // One conversation: named as stored, to use its own index.
+            let conversation = serde_json::to_string(&ConversationKey {
+                network: network.clone(),
+                target: target.clone(),
+            })
+            .map_err(describe)?;
+            sql += &format!(" AND r.conversation={}", bind(conversation.into()));
+        }
+        let targets: Vec<String> = std::iter::once(target)
+            .chain(&query.target_also)
+            .map(|target| bind(target.clone().into()))
+            .collect();
+        sql += &format!(" AND r.target IN ({})", targets.join(","));
+    }
+    if !query.sender.is_empty() {
+        sql += &format!(
+            " AND r.sender_fold={}",
+            bind(query.sender.to_lowercase().into())
+        );
+    }
+    if query.from.is_some() || query.until.is_some() {
+        let mut range = "r.occurred IS NOT NULL".to_string();
+        if let Some(from) = query.from {
+            range += &format!(" AND {TIME}>={}", bind(from.into()));
+        }
+        if let Some(until) = query.until {
+            range += &format!(" AND {TIME}<{}", bind(until.into()));
+        }
+        sql += &if query.include_undated {
+            format!(" AND (r.occurred IS NULL OR ({range}))")
+        } else {
+            format!(" AND {range}")
+        };
+    }
+    if !query.network_pattern.is_empty() {
+        sql += &format!(
+            " AND instr(lower(r.network),{})>0",
+            bind(query.network_pattern.to_lowercase().into())
+        );
+    }
+    if let Some((occurred, rowid)) = query.after {
+        let (at, row) = (bind(occurred.into()), bind(rowid.into()));
+        sql += &format!(" AND {TIME}<={at} AND ({TIME}<{at} OR r.rowid<{row})");
+    }
+    sql += &format!(" ORDER BY {TIME} DESC,r.rowid DESC LIMIT 101");
+    Ok((sql, values))
+}
+
+/// The rows either side of `(?5,?2)` in conversation `?1`, the centre among
+/// the earlier ones.
+fn context_sql() -> String {
+    format!(
+        "SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
+           AND {TIME}<=?5 AND ({TIME}<?5 OR rowid<=?2) ORDER BY {TIME} DESC,rowid DESC LIMIT ?3)
+         UNION ALL SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
+           AND {TIME}>=?5 AND ({TIME}>?5 OR rowid>?2) ORDER BY {TIME},rowid LIMIT ?4)"
+    )
+}
+
 fn execute_search(
     db: &mut Connection,
     query: &SearchQuery,
@@ -2030,60 +2131,10 @@ fn execute_search(
 ) -> Result<(Vec<ArchiveRecord>, Option<SearchCursor>), String> {
     let progress = QueryProgress::new(db, cancel, Some(generation))?;
     let db = &*progress.0;
-    let text = query.text.to_lowercase();
-    let use_fts = text.chars().count() >= 3;
-    let mut sql = String::from(
-        "SELECT r.data,coalesce(r.occurred,-9223372036854775808),r.rowid FROM records r ",
-    );
-    if use_fts {
-        sql.push_str("JOIN record_search ON record_search.rowid=r.rowid ");
-    }
-    sql.push_str("WHERE r.deleted=0 AND (?1='' OR r.network=?1) AND (?2='' OR r.target IN (?2,?11,?12,?13))
-       AND (?3='' OR r.sender_fold=?3) AND ((?4 IS NULL AND ?5 IS NULL) OR
-       (r.occurred IS NOT NULL AND (?4 IS NULL OR r.occurred>=?4) AND (?5 IS NULL OR r.occurred<?5)) OR (?6 AND r.occurred IS NULL)) ");
-    if use_fts {
-        sql.push_str("AND record_search MATCH ?7 ");
-    } else {
-        sql.push_str("AND (instr(r.body_fold,?7)>0 OR instr(r.sender_fold,?7)>0) ");
-    }
-    sql.push_str("AND (?9='' OR instr(lower(r.network),?9)>0) AND (?8 IS NULL OR (coalesce(r.occurred,-9223372036854775808),r.rowid)<(?8,?10))
-       ORDER BY coalesce(r.occurred,-9223372036854775808) DESC,r.rowid DESC LIMIT 101");
-    let needle = if use_fts {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text
-    };
+    let (sql, values) = search_sql(query)?;
     let mut stmt = db.prepare(&sql).map_err(describe)?;
-    let network = query
-        .network
-        .as_ref()
-        .map(LogicalNetworkKey::storage_key)
-        .unwrap_or_default();
-    // Unused slots repeat the primary target, which the IN list already holds.
-    let also = |index: usize| {
-        query
-            .target_also
-            .get(index)
-            .map(String::as_str)
-            .or(query.target.as_deref())
-            .unwrap_or("")
-    };
     let mut rows = stmt
-        .query(params![
-            network,
-            query.target.as_deref().unwrap_or(""),
-            query.sender.to_lowercase(),
-            query.from,
-            query.until,
-            query.include_undated,
-            needle,
-            query.after.map(|(occurred, _)| occurred),
-            query.network_pattern.to_lowercase(),
-            query.after.map_or(0, |(_, rowid)| rowid),
-            also(0),
-            also(1),
-            also(2)
-        ])
+        .query(rusqlite::params_from_iter(values))
         .map_err(describe)?;
     let mut found = Vec::new();
     let mut cursors = Vec::new();
@@ -2116,25 +2167,36 @@ fn execute_context(
         })
         .optional()
         .map_err(describe)?;
-    let center: Option<(i64,Option<i64>)> = db
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?));
+    // By id, then by server id: one statement with both would walk the whole
+    // conversation. The `+` keeps the planner on the id index.
+    let mut center = db
         .query_row(
-            "SELECT rowid,occurred FROM records WHERE conversation=?1 AND (id=?2 OR (?3!='' AND msgid=?3))",
-            params![
-                conversation,
-                survivor.as_deref().unwrap_or(id),
-                reference.server_msgid.as_deref().unwrap_or("")
-            ],
-            |r| Ok((r.get(0)?,r.get(1)?)),
+            "SELECT rowid,occurred FROM records WHERE id=?2 AND +conversation=?1",
+            params![conversation, survivor.as_deref().unwrap_or(id)],
+            row,
         )
         .optional()
         .map_err(describe)?;
+    if center.is_none()
+        && let Some(msgid) = reference
+            .server_msgid
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    {
+        center = db
+            .query_row(
+                "SELECT rowid,occurred FROM records WHERE conversation=?1 AND msgid=?2",
+                params![conversation, msgid],
+                row,
+            )
+            .optional()
+            .map_err(describe)?;
+    }
     let Some((center, occurred)) = center else {
         return Ok(Vec::new());
     };
-    let mut stmt=db.prepare("SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
-       AND (coalesce(occurred,-9223372036854775808),rowid)<=(?5,?2) ORDER BY coalesce(occurred,-9223372036854775808) DESC,rowid DESC LIMIT ?3)
-       UNION ALL SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
-       AND (coalesce(occurred,-9223372036854775808),rowid)>(?5,?2) ORDER BY coalesce(occurred,-9223372036854775808),rowid LIMIT ?4)").map_err(describe)?;
+    let mut stmt = db.prepare(&context_sql()).map_err(describe)?;
     let rows = stmt
         .query_map(
             params![
@@ -4593,6 +4655,206 @@ mod tests {
         .unwrap();
         import(&mut db, &root.0);
         assert_eq!(bodies(&db), ["rotated", "more", "yet more"]);
+    }
+
+    /// Rows over two networks and conversations, with tied and unknown times.
+    fn mixed_history(db: &Connection, rows: usize) -> Vec<ArchiveRecord> {
+        let mut records = Vec::new();
+        begin(db).unwrap();
+        for index in 0..rows {
+            let mut row = record(
+                if index % 3 == 0 { "#b" } else { "#a" },
+                &format!("message number {index}"),
+                &format!("m{index}"),
+            );
+            if index % 5 == 0 {
+                row.conversation.network = LogicalNetworkKey::Legacy {
+                    source: "old.example".into(),
+                };
+            }
+            row.sender = if index % 4 == 0 { "bob" } else { "alice" }.into();
+            row.received_at = (index % 11 != 0).then_some(1_000 + (index * 7 % 97) as i64);
+            project(
+                db,
+                &JournalEvent::Upsert {
+                    record: Box::new(row.clone()),
+                },
+            )
+            .unwrap();
+            records.push(row);
+        }
+        commit(db).unwrap();
+        records
+    }
+
+    #[test]
+    fn context_reads_only_the_rows_around_its_message() {
+        let mut db = test_db();
+        let records = mixed_history(&db, 6000);
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = steps.clone();
+        db.progress_handler(
+            100,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let found = execute_context(&db, &records[3001].reference(), 5).unwrap();
+        assert_eq!(found.len(), 11);
+        // Sorting the conversation costs thousands of these (#461).
+        let steps = steps.load(Ordering::Relaxed);
+        assert!(steps < 40, "{steps}00 virtual machine steps");
+    }
+
+    #[test]
+    fn history_queries_walk_a_time_index_without_sorting() {
+        let db = test_db();
+        let network = conversation("#a").network;
+        for (query, index) in [
+            (SearchQuery::default(), "record_time"),
+            (
+                SearchQuery {
+                    network: Some(network.clone()),
+                    after: Some((5, 5)),
+                    ..Default::default()
+                },
+                "network_time",
+            ),
+            (
+                SearchQuery {
+                    network: Some(network),
+                    target: Some("#a".into()),
+                    text: "ab".into(),
+                    ..Default::default()
+                },
+                "conversation_time",
+            ),
+        ] {
+            let plan = plan(&db, &search_sql(&query).unwrap().0);
+            assert!(plan.contains(index) && !plan.contains("TEMP"), "{plan}");
+        }
+        let context = plan(&db, &context_sql());
+        assert!(
+            context
+                .matches("conversation_time (conversation=? AND")
+                .count()
+                == 2
+                && !context.contains("TEMP"),
+            "{context}"
+        );
+        let text = SearchQuery {
+            text: "needle".into(),
+            ..Default::default()
+        };
+        let plan = plan(&db, &search_sql(&text).unwrap().0);
+        assert!(plan.starts_with("SCAN record_search"), "{plan}");
+    }
+
+    #[test]
+    fn filtered_pages_and_context_keep_their_order_and_rows() {
+        let mut db = test_db();
+        let records = mixed_history(&db, 700);
+        let time = |index: usize| records[index].received_at.unwrap_or(i64::MIN);
+        // Newest first; among equal times, the one stored last.
+        let mut order: Vec<usize> = (0..records.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse((time(index), index)));
+        let network = records[1].conversation.network.clone();
+        let target = |name: &str| Some(name.to_string());
+        let queries = [
+            SearchQuery::default(),
+            SearchQuery {
+                network: Some(network.clone()),
+                ..Default::default()
+            },
+            SearchQuery {
+                network: Some(network.clone()),
+                target: target("#a"),
+                ..Default::default()
+            },
+            SearchQuery {
+                target: target("#b"),
+                sender: "Bob".into(),
+                ..Default::default()
+            },
+            SearchQuery {
+                target: target("#a"),
+                target_also: vec!["#b".into()],
+                text: "number 1".into(),
+                ..Default::default()
+            },
+            SearchQuery {
+                text: "r ".into(),
+                from: Some(1_020),
+                until: Some(1_060),
+                ..Default::default()
+            },
+            SearchQuery {
+                network_pattern: "OLD.".into(),
+                until: Some(1_050),
+                include_undated: true,
+                ..Default::default()
+            },
+        ];
+        for mut query in queries {
+            let expected: Vec<&str> = order
+                .iter()
+                .map(|&index| (&records[index], records[index].received_at))
+                .filter(|(row, at)| {
+                    let targets = query.target.iter().chain(&query.target_also);
+                    let dated = query.from.is_some() || query.until.is_some();
+                    query
+                        .network
+                        .as_ref()
+                        .is_none_or(|n| *n == row.conversation.network)
+                        && (query.target.is_none()
+                            || targets.into_iter().any(|t| *t == row.conversation.target))
+                        && (query.sender.is_empty() || query.sender.to_lowercase() == row.sender)
+                        && (query.text.is_empty() || row.body.contains(&query.text))
+                        && (query.network_pattern.is_empty()
+                            || row.conversation.network.storage_key().contains("old."))
+                        && (!dated
+                            || match *at {
+                                Some(at) => {
+                                    query.from.is_none_or(|from| at >= from)
+                                        && query.until.is_none_or(|until| at < until)
+                                }
+                                None => query.include_undated,
+                            })
+                })
+                .map(|(row, _)| row.body.as_str())
+                .collect();
+            assert!(!expected.is_empty(), "{query:?}");
+            let mut shown = Vec::new();
+            loop {
+                let (page, next) =
+                    execute_search(&mut db, &query, &ArchiveClient::default(), 0).unwrap();
+                shown.extend(page.into_iter().map(|row| row.body));
+                if next.is_none() {
+                    break;
+                }
+                query.after = next;
+            }
+            assert_eq!(shown, expected, "{query:?}");
+        }
+        for center in [0, 1, 11, 350, 699] {
+            let conversation = &records[center].conversation;
+            let around: Vec<usize> = order
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&index| records[index].conversation == *conversation)
+                .collect();
+            let at = around.iter().position(|&index| index == center).unwrap();
+            let expected: Vec<&str> = around[at.saturating_sub(4)..(at + 5).min(around.len())]
+                .iter()
+                .map(|&index| records[index].body.as_str())
+                .collect();
+            let found = execute_context(&db, &records[center].reference(), 4).unwrap();
+            let found: Vec<&str> = found.iter().map(|row| row.body.as_str()).collect();
+            assert_eq!(found, expected, "context of row {center}");
+        }
     }
 
     #[test]
