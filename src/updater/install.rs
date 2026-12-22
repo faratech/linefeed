@@ -719,6 +719,19 @@ fn recover_startup(
                 return Err(io::Error::other("Invalid supervised update launch"));
             }
         } else {
+            if tx.phase == Phase::Replaced
+                && tx.directory.join(ROLLBACK_MARKER).exists()
+                && own_hash == tx.new_hash
+            {
+                finish_rollback(&mut tx)?;
+                // Restored into this session below; a copy left on disk would
+                // be restored a second time by the previous version.
+                if tx.restart && tx.snapshot().exists() {
+                    let snapshot = read_json(&tx.snapshot())?;
+                    let _ = fs::remove_file(tx.snapshot());
+                    return Ok((Some(tx), Some(snapshot)));
+                }
+            }
             // Recover an interrupted replacement before opening the GUI.
             reconcile(&mut tx)?;
             if tx.phase == Phase::Staged && (tx.restart || tx.snapshot().exists()) {
@@ -1220,39 +1233,44 @@ fn apply_transaction_within(tx: &mut Transaction, running_wait: Duration) -> io:
     // The probe above may have run for 30s; re-hash (and re-verify the
     // Windows signature) immediately before replacement (issue #198).
     verify_candidate(tx)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match platform::replace(&tx.paths.target, &tx.candidate(), Some(&tx.backup())) {
-            Ok(()) => break,
-            Err(e) => {
-                // ReplaceFileW can move the original to backup on failure.
-                let target_hash = hash(&tx.paths.target).ok();
-                if target_hash.as_deref() == Some(&tx.new_hash) {
-                    break;
-                }
-                if target_hash.as_deref() != Some(&tx.old_hash) {
-                    reconcile(tx)?;
-                }
-                if tx.phase == Phase::RolledBack || Instant::now() >= deadline {
-                    if tx.phase != Phase::RolledBack {
-                        tx.phase = Phase::Staged;
-                        tx.save()?;
-                    }
-                    write_json(
-                        &tx.paths.state.join("result.json"),
-                        &format!("Update installation failed: {e}"),
-                    )?;
-                    if tx.restart {
-                        tx.phase = Phase::RolledBack;
-                        tx.save()?;
-                    }
-                    return Err(e);
-                }
-                // A backup copy from an unsuccessful Unix attempt may exist.
-                let _ = fs::remove_file(tx.backup());
-                std::thread::sleep(Duration::from_millis(250));
+    let (target, candidate, backup) = (tx.paths.target.clone(), tx.candidate(), tx.backup());
+    let gave_up = retry_replacement(
+        REPLACE_WINDOW,
+        || {
+            // A backup copy from an unsuccessful Unix attempt may exist.
+            let _ = fs::remove_file(&backup);
+            platform::replace(&target, &candidate, Some(&backup))
+        },
+        || {
+            // ReplaceFileW can move the original to backup on failure.
+            let target_hash = hash(&target).ok();
+            if target_hash.as_deref() == Some(&tx.new_hash) {
+                return Ok(AfterFailure::Settled);
             }
+            if target_hash.as_deref() != Some(&tx.old_hash) {
+                reconcile(tx)?;
+            }
+            Ok(if tx.phase == Phase::RolledBack {
+                AfterFailure::GiveUp
+            } else {
+                AfterFailure::Retry
+            })
+        },
+    )?;
+    if let Some(e) = gave_up {
+        if tx.phase != Phase::RolledBack {
+            tx.phase = Phase::Staged;
+            tx.save()?;
         }
+        write_json(
+            &tx.paths.state.join("result.json"),
+            &format!("Update installation failed: {e}"),
+        )?;
+        if tx.restart {
+            tx.phase = Phase::RolledBack;
+            tx.save()?;
+        }
+        return Err(e);
     }
     tx.phase = Phase::Replaced;
     tx.save()?;
@@ -1343,17 +1361,139 @@ fn wait_healthy(tx: &Transaction, child: &mut Child) -> io::Result<bool> {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-fn rollback(tx: &mut Transaction) -> io::Result<()> {
-    if hash(&tx.paths.target)? != tx.new_hash || hash(&tx.backup())? != tx.old_hash {
-        return Err(io::Error::other("Rollback files changed"));
+/// How long the helper keeps trying to replace the executable. Antivirus and
+/// indexers can hold a freshly written or just-run program open for a while,
+/// failing a replacement that works moments later.
+const REPLACE_WINDOW: Duration = Duration::from_secs(15);
+/// The same for a rollback finished at startup: nothing is shown until startup
+/// returns, and a failure is retried by the next launch.
+const STARTUP_ROLLBACK_WINDOW: Duration = Duration::from_secs(2);
+
+/// What a failed replacement attempt left behind.
+enum AfterFailure {
+    /// The wanted executable is in place after all.
+    Settled,
+    /// Another attempt may work.
+    Retry,
+    /// Retrying cannot help.
+    GiveUp,
+}
+
+/// Run `replace` until it works or `window` has passed, letting `after_failure`
+/// repair what a failed attempt left. Returns the last replacement error when
+/// giving up; an error from `after_failure` ends the attempts at once.
+fn retry_replacement(
+    window: Duration,
+    mut replace: impl FnMut() -> io::Result<()>,
+    mut after_failure: impl FnMut() -> io::Result<AfterFailure>,
+) -> io::Result<Option<io::Error>> {
+    let deadline = Instant::now() + window;
+    loop {
+        let Err(error) = replace() else {
+            return Ok(None);
+        };
+        match after_failure()? {
+            AfterFailure::Settled => return Ok(None),
+            AfterFailure::Retry if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            AfterFailure::Retry | AfterFailure::GiveUp => return Ok(Some(error)),
+        }
     }
-    platform::replace(&tx.paths.target, &tx.backup(), None)?;
+}
+
+/// Present in the staging directory once a rollback has been decided, so that
+/// one which could not finish is completed by a later start.
+const ROLLBACK_MARKER: &str = "rollback";
+
+fn replace_with_old(tx: &Transaction, target: &Path, backup: &Path) -> io::Result<()> {
+    // Windows cannot delete a running image but can rename it, so give
+    // ReplaceFileW somewhere to move the failed version. A rollback finished
+    // at startup is replacing the very program that runs it.
+    let failed = cfg!(windows).then(|| tx.directory.join("failed"));
+    if let Some(failed) = &failed {
+        let _ = fs::remove_file(failed);
+    }
+    platform::replace(target, backup, failed.as_deref())
+}
+
+fn rollback(tx: &mut Transaction) -> io::Result<()> {
+    let files = tx.clone();
+    rollback_with(tx, REPLACE_WINDOW, |target, backup| {
+        replace_with_old(&files, target, backup)
+    })
+}
+
+/// Put the previous executable back. The failed version is recorded before the
+/// first attempt, so it is never installed again even if this cannot be done or
+/// is interrupted, and the journal and backup stay for a later start to finish.
+fn rollback_with(
+    tx: &mut Transaction,
+    window: Duration,
+    mut replace: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let (target, backup) = (tx.paths.target.clone(), tx.backup());
+    let changed = || io::Error::other("Rollback files changed");
+    // A target that cannot be read at all may only be held open; one that
+    // reads as something else is not ours to overwrite.
+    let unexpected = |found: io::Result<String>| {
+        found.is_ok_and(|found| found != tx.new_hash && found != tx.old_hash)
+    };
+    if hash(&target).is_ok_and(|found| found != tx.new_hash) || hash(&backup)? != tx.old_hash {
+        return Err(changed());
+    }
+    let recorded = write_json(&tx.paths.state.join("failed.json"), &tx.version);
+    // Best effort: without it only the automatic completion is lost.
+    let _ = new_file(&tx.directory.join(ROLLBACK_MARKER));
+    let gave_up = retry_replacement(
+        window,
+        || replace(&target, &backup),
+        || {
+            if unexpected(hash(&target)) {
+                return Err(changed());
+            }
+            if hash(&target).ok().as_deref() == Some(&tx.old_hash) {
+                return Ok(AfterFailure::Settled);
+            }
+            // ReplaceFileW can fail after moving the target away.
+            if matches!(target.try_exists(), Ok(false)) && fs::rename(&backup, &target).is_ok() {
+                return Ok(AfterFailure::Settled);
+            }
+            Ok(AfterFailure::Retry)
+        },
+    )?;
+    if let Some(error) = gave_up {
+        return Err(io::Error::other(format!(
+            "the new version failed to start and the previous one could not be restored yet: \
+             {error}. Start Linefeed again to finish restoring it"
+        )));
+    }
+    platform::sync_dir(target.parent().unwrap())?;
     tx.phase = Phase::RolledBack;
     tx.save()?;
-    write_json(&tx.paths.state.join("failed.json"), &tx.version)?;
     write_json(
         &tx.paths.state.join("result.json"),
         &"Update failed to start; the previous version was restored",
+    )?;
+    recorded
+}
+
+/// Complete a rollback that the helper could not, before reconciliation can
+/// take the still-installed failed version for a successful update. It fails
+/// closed like other recovery errors, so the journal and backup survive for
+/// the next start.
+fn finish_rollback(tx: &mut Transaction) -> io::Result<()> {
+    let running = tx.paths.run_lock()?;
+    // Never replace the executable under another instance.
+    timed_lock(&running, false, STARTUP_ROLLBACK_WINDOW)?;
+    let files = tx.clone();
+    rollback_with(tx, STARTUP_ROLLBACK_WINDOW, |target, backup| {
+        replace_with_old(&files, target, backup)
+    })?;
+    write_json(
+        &tx.paths.state.join("result.json"),
+        &"The previous version has been restored because the update failed to start. \
+          Restart Linefeed to use it.",
     )
 }
 fn launch_fallback(tx: &Transaction) -> io::Result<()> {
@@ -2280,6 +2420,71 @@ mod tests {
         finish(tx).unwrap();
         assert!(!tx.snapshot().exists());
         assert!(tx.paths.state.join("failed.json").exists());
+    }
+    /// A fixture whose new executable is installed and waiting to be undone.
+    fn installed_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        let tx = &mut fixture.tx;
+        platform::replace(&tx.paths.target, &tx.candidate(), Some(&tx.backup())).unwrap();
+        tx.phase = Phase::Replaced;
+        tx.save().unwrap();
+        fixture
+    }
+    fn held_open() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, "held open by a scanner")
+    }
+    #[test]
+    fn rollback_retries_while_the_new_executable_is_held_open() {
+        let mut fixture = installed_fixture();
+        let tx = &mut fixture.tx;
+        let mut failures = 2;
+        rollback_with(tx, Duration::from_secs(10), |target, backup| {
+            if failures > 0 {
+                failures -= 1;
+                return Err(held_open());
+            }
+            platform::replace(target, backup, None)
+        })
+        .unwrap();
+        assert!(tx.phase == Phase::RolledBack);
+        assert_eq!(hash(&tx.paths.target).unwrap(), tx.old_hash);
+    }
+    #[test]
+    fn rollback_that_cannot_finish_records_the_failure_and_a_later_start_completes_it() {
+        let mut fixture = installed_fixture();
+        let tx = &mut fixture.tx;
+        tx.restart = true;
+        tx.save().unwrap();
+        write_json(&tx.snapshot(), &crate::gui::UpdateSession::default()).unwrap();
+        let error = rollback_with(tx, Duration::from_millis(300), |_, _| Err(held_open()));
+        assert!(error.is_err());
+        assert_eq!(
+            read_json::<String>(&tx.paths.state.join("failed.json")).ok(),
+            Some(tx.version.clone())
+        );
+        // Nothing needed to finish the job is gone.
+        assert_eq!(hash(&tx.backup()).unwrap(), tx.old_hash);
+        let journal: Transaction = read_json(&tx.paths.journal()).unwrap();
+        assert!(journal.phase == Phase::Replaced);
+
+        let (acknowledgment, snapshot) = recover_startup(&tx.paths, None).unwrap();
+        assert_eq!(hash(&tx.paths.target).unwrap(), tx.old_hash);
+        assert!(acknowledgment.unwrap().phase == Phase::RolledBack);
+        // Handed to this session, and not left to be restored twice.
+        assert!(snapshot.is_some());
+        assert!(!tx.snapshot().exists());
+    }
+    #[test]
+    fn rollback_restores_a_target_that_a_partial_replacement_moved_away() {
+        let mut fixture = installed_fixture();
+        let tx = &mut fixture.tx;
+        rollback_with(tx, Duration::from_secs(10), |target, _| {
+            fs::remove_file(target)?;
+            Err(held_open())
+        })
+        .unwrap();
+        assert!(tx.phase == Phase::RolledBack);
+        assert_eq!(hash(&tx.paths.target).unwrap(), tx.old_hash);
     }
     #[test]
     fn running_instance_locks_block_apply_until_every_instance_exits() {
