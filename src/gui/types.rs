@@ -1128,6 +1128,8 @@ pub struct Channel {
     /// The last answer to "where do the unread rows start", which the
     /// sidebar asks of every conversation on every frame (#466).
     unread_cache: Cell<Option<UnreadSummary>>,
+    /// Rows of requested history allowed above the scrollback limit (#450).
+    pub(crate) history_overflow: usize,
     pub key: Option<String>, // Channel key for auto-rejoin
     pub bans: Vec<BanEntry>,
     pub ban_list_complete: bool,
@@ -1311,6 +1313,7 @@ impl Channel {
             messages: Default::default(),
             unread: 0,
             unread_cache: Cell::new(None),
+            history_overflow: 0,
             key: None,
             bans: Vec::new(),
             ban_list_complete: false,
@@ -2002,14 +2005,13 @@ impl Channel {
             return false;
         }
         self.messages.push_back(msg);
-        // Requested history may stand above the limit (#450). Give that
-        // space back a row at a time, so what is being read does not vanish
-        // with the next line.
+        // Requested history gives its extra room back a row at a time, so
+        // what is being read does not vanish with the next line (#450).
+        self.history_overflow = self.history_overflow.saturating_sub(1);
         if max > 0 {
-            for _ in 0..2 {
-                if self.messages.len() > max {
-                    self.messages.pop_front();
-                }
+            let limit = max.saturating_add(self.history_overflow);
+            while self.messages.len() > limit {
+                self.messages.pop_front();
             }
         }
         true
@@ -2378,6 +2380,20 @@ mod tests {
         check(&channel, "after take_rows");
         channel.messages.clear();
         check(&channel, "clear");
+    }
+
+    /// Only requested history may stand above the limit (#450). A tab that is
+    /// over it because the user lowered the limit is trimmed at once.
+    #[test]
+    fn lowering_the_scrollback_limit_trims_a_long_tab_at_the_next_message() {
+        let mut channel = Channel::new();
+        let row = |text: &str| ChatMessage::new_fmt("bob", text, "short");
+        for line in 0..1000 {
+            channel.push_trimmed(row(&format!("line {line}")), 1000);
+        }
+        channel.push_trimmed(row("next"), 100);
+        assert_eq!(channel.messages.len(), 100);
+        assert_eq!(channel.messages.back().unwrap().content, "next");
     }
 
     #[test]

@@ -3368,7 +3368,7 @@ impl Session {
             let limit = if requested {
                 ceiling
             } else {
-                channel.messages.len().clamp(self.max_scrollback, ceiling)
+                self.max_scrollback.saturating_add(channel.history_overflow)
             };
             let mut rows = channel.messages.take_rows();
             if batch.request.placement == HistoryPlacement::Prepend {
@@ -3388,6 +3388,7 @@ impl Session {
                 );
             }
             channel.replace_history(rows, limit);
+            channel.history_overflow = channel.messages.len().saturating_sub(self.max_scrollback);
         }
         let pending_ids: Vec<_> = self
             .conversations
