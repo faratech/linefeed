@@ -2320,12 +2320,11 @@ impl IrcClient {
                     if available_tokens.contains_key("znc.in/self-message") {
                         caps_to_request.push("znc.in/self-message");
                     }
-                    if available_tokens.contains_key("znc.in/playback")
-                        && available_tokens.contains_key("batch")
-                        && !available_tokens.contains_key("draft/chathistory")
-                    {
-                        caps_to_request.push("znc.in/playback");
-                    }
+                    // znc.in/playback is deliberately not requested: it
+                    // makes the playback module drop the lines ZNC replays on
+                    // attach, and with AutoClearChanBuffer (the default) ZNC
+                    // clears the buffer anyway, before any PLAY could ask for
+                    // it (#441). Without it ZNC replays everything itself.
                 }
             }
         }
@@ -3471,6 +3470,66 @@ mod tests {
             .unwrap();
             assert_eq!(port, Some(6697));
             server.await.unwrap();
+        });
+    }
+
+    /// #441: a ZNC connection must leave the buffer replay to ZNC. Holding
+    /// znc.in/playback suppresses it, whether or not PLAY is ever sent.
+    #[test]
+    fn znc_connections_do_not_suppress_the_buffer_replay() {
+        test_runtime().block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_read = BufReader::new(client_read);
+            let (server_read, mut server_write) = tokio::io::split(server_io);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_read);
+                server_write
+                    .write_all(
+                        b":znc CAP * LS :batch server-time znc.in/playback znc.in/self-message\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut requested = Vec::new();
+                loop {
+                    let line = read_wire_line(&mut reader).await;
+                    if let Some(caps) = line.strip_prefix("CAP REQ :") {
+                        requested.extend(caps.split_whitespace().map(str::to_string));
+                        let ack = format!(":znc CAP * ACK :{caps}\r\n");
+                        server_write.write_all(ack.as_bytes()).await.unwrap();
+                    } else if line == "CAP END" {
+                        break;
+                    }
+                }
+                server_write
+                    .write_all(b":znc 001 alice :Welcome\r\n")
+                    .await
+                    .unwrap();
+                requested
+            });
+            let client = IrcClient::new(ServerConfig {
+                nick: "alice".into(),
+                password: Some("secret".into()),
+                bouncer: Some(crate::irc::bouncer::BouncerBinding {
+                    provider: crate::irc::bouncer::BouncerProvider::Znc,
+                    account: "alice".into(),
+                    network: "libera".into(),
+                    client_id: "test".into(),
+                }),
+                ..ServerConfig::default()
+            });
+            let (msg_tx, _msg_rx) = mpsc::channel(100);
+            let (_nick_tx, mut nick_rx) = mpsc::unbounded_channel::<String>();
+            client
+                .send_registration(&mut client_write, &mut client_read, &msg_tx, &mut nick_rx)
+                .await
+                .unwrap();
+            let requested = server.await.unwrap();
+            assert!(requested.iter().any(|cap| cap == "znc.in/self-message"));
+            assert!(
+                !requested.iter().any(|cap| cap == "znc.in/playback"),
+                "{requested:?}"
+            );
         });
     }
 
