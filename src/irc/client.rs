@@ -283,6 +283,32 @@ where
     connect_first_reachable(&addrs, deadline, shares, connect).await
 }
 
+/// The probe's connect budget is only a couple of seconds, so a silent first
+/// address is given up on much sooner than a real connection would (#430).
+const STS_PROBE_ATTEMPT_SHARES: AttemptShares = AttemptShares {
+    cap: Duration::from_millis(600),
+    floor: Duration::from_millis(200),
+};
+
+/// Connect the STS probe to the first of `addrs` that answers, with the same
+/// per-address fallback as the real connection: without it a dead first
+/// address hid the policy, and the real connection then sent PASS in
+/// plaintext to an address further down the list (#430). A third of the time
+/// left until `deadline` is kept for the CAP exchange.
+async fn connect_sts_probe<T, F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+    connect: F,
+) -> std::io::Result<T>
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let now = tokio::time::Instant::now();
+    let connect_by = now + deadline.saturating_duration_since(now) * 2 / 3;
+    connect_first_reachable(addrs, connect_by, STS_PROBE_ATTEMPT_SHARES, connect).await
+}
+
 /// Watch the command channel while a connection phase is otherwise blocked.
 /// A queued QUIT or a closed channel is cancellation; other commands are kept
 /// in order and delivered once registration succeeds.
@@ -1582,11 +1608,13 @@ impl IrcClient {
             _ = wait_for_disconnect(outgoing_rx, pending_commands) => {
                 return Err("Connection cancelled during STS probe".into());
             }
-            result = tokio::time::timeout_at(deadline, TcpStream::connect((host, port))) => {
-                match result {
-                    Ok(Ok(stream)) => stream,
-                    _ => return Ok(None),
-                }
+            result = async {
+                let lookup = tokio::net::lookup_host((host, port));
+                let addrs: Vec<_> = tokio::time::timeout_at(deadline, lookup).await.ok()?.ok()?.collect();
+                connect_sts_probe(&addrs, deadline, TcpStream::connect).await.ok()
+            } => match result {
+                Some(stream) => stream,
+                None => return Ok(None),
             }
         };
         Self::probe_sts_over(stream, deadline, incoming_tx, outgoing_rx, pending_commands).await
@@ -3401,6 +3429,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
         }
+    }
+
+    /// #430: a first address that never answers must leave the probe time to
+    /// reach the next one and read the policy from it.
+    #[test]
+    fn a_silent_first_address_does_not_hide_the_sts_policy() {
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream
+                    .write_all(b":srv CAP * LS :sts=port=6697,duration=60\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+            // Never dialled: the connector below leaves it unanswered.
+            let dead: std::net::SocketAddr = "192.0.2.1:6667".parse().unwrap();
+            let deadline = tokio::time::Instant::now() + STS_PROBE_TIMEOUT;
+            let stream = connect_sts_probe(&[dead, live], deadline, |addr| async move {
+                if addr == dead {
+                    std::future::pending::<()>().await;
+                }
+                TcpStream::connect(addr).await
+            })
+            .await
+            .expect("the live address is reached");
+
+            let (incoming_tx, _incoming_rx) = mpsc::channel(4);
+            let (_command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let port = IrcClient::probe_sts_over(
+                stream,
+                deadline,
+                &incoming_tx,
+                &mut command_rx,
+                &mut VecDeque::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(port, Some(6697));
+            server.await.unwrap();
+        });
     }
 
     /// STS only governs upgrading insecure connections: a TLS profile for
