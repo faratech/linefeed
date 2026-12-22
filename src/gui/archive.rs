@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -1326,7 +1326,7 @@ fn reset_projection(db: &Connection) -> Result<(), String> {
         DROP TABLE IF EXISTS record_search;
         DELETE FROM records; DELETE FROM tombstones;
         DELETE FROM reactions; DELETE FROM redirects; DELETE FROM sources;
-        DELETE FROM legacy_sources; DELETE FROM text_copies; DELETE FROM journal_manifest;
+        DELETE FROM legacy_sources; DELETE FROM text_copies; DELETE FROM journal_manifest; DELETE FROM log_progress;
         {SEARCH_TABLE}
         INSERT INTO record_search(record_search, rank) VALUES('secure-delete', 1);
         COMMIT;"
@@ -1526,7 +1526,7 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         // This database is a cache. The journal and original text logs remain authoritative.
         db.execute_batch("DROP TABLE IF EXISTS record_search; DROP TABLE IF EXISTS records;
           DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS reactions; DROP TABLE IF EXISTS redirects;
-          DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS legacy_sources; DROP TABLE IF EXISTS text_copies; DROP TABLE IF EXISTS journal_manifest;")?;
+          DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS legacy_sources; DROP TABLE IF EXISTS text_copies; DROP TABLE IF EXISTS journal_manifest; DROP TABLE IF EXISTS log_progress;")?;
     }
     db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,
@@ -1547,6 +1547,9 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         -- Merges and purges look both tables up by these columns, once or more per row (#458).
         CREATE INDEX IF NOT EXISTS copy_record ON text_copies(id);
         CREATE INDEX IF NOT EXISTS redirect_survivor ON redirects(survivor);
+        -- How much of each text log is imported, and what that part held (#459).
+        CREATE TABLE IF NOT EXISTS log_progress(path TEXT PRIMARY KEY,generation TEXT NOT NULL,
+          length INTEGER NOT NULL,digest TEXT NOT NULL);
         PRAGMA user_version=2;"))?;
     // An FTS5 delete appends a tombstone and leaves the deleted terms in the
     // segment b-tree until a merge; PRAGMA secure_delete does not reach them,
@@ -2902,6 +2905,8 @@ fn purge_legacy_source(db: &Connection, source: &str) -> Result<(), String> {
     }
     db.execute("DELETE FROM sources WHERE path=?1", [source])
         .map_err(describe)?;
+    db.execute("DELETE FROM log_progress WHERE path=?1", [source])
+        .map_err(describe)?;
     Ok(())
 }
 
@@ -2965,8 +2970,39 @@ fn import_legacy(
         if prior.as_deref() == Some(&fingerprint) {
             continue;
         }
+        // A log that only grew keeps what was imported from it: hashing the
+        // old part is far cheaper than importing it again. Anything else, a
+        // rewrite, truncation or replacement, starts over (#459).
+        let progress: Option<(String, i64, String)> = db
+            .query_row(
+                "SELECT generation,length,digest FROM log_progress WHERE path=?1",
+                [&source],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(describe)?;
+        let mut contents = DigestReader {
+            file,
+            digest: Sha256::new(),
+        };
+        let mut imported = 0u64;
+        if let Some((known, length, digest)) = progress
+            && known == generation
+            && let Ok(length) = u64::try_from(length)
+            && length <= metadata.len()
+        {
+            std::io::copy(&mut (&mut contents).take(length), &mut std::io::sink())
+                .map_err(describe)?;
+            if hex_digest(&contents.digest) == digest {
+                imported = length;
+            }
+        }
         begin(db)?;
-        purge_legacy_source(db, &source)?;
+        if imported == 0 {
+            contents.file.rewind().map_err(describe)?;
+            contents.digest = Sha256::new();
+            purge_legacy_source(db, &source)?;
+        }
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let target = stem
             .rsplit_once('~')
@@ -2976,8 +3012,8 @@ fn import_legacy(
             network: LogicalNetworkKey::Legacy { source: folder },
             target: target.clone(),
         };
-        let mut reader = BufReader::new(file);
-        let mut offset = 0u64;
+        let mut reader = BufReader::new(contents);
+        let mut offset = imported;
         while let Some((bytes, len, oversized)) = bounded_line(&mut reader).map_err(describe)? {
             if client.stop.load(Ordering::SeqCst) {
                 return commit(db);
@@ -3035,6 +3071,32 @@ fn import_legacy(
                 begin(db)?;
             }
         }
+        let mut contents = reader.into_inner();
+        // Only an end on a line boundary can be continued from: a partial line
+        // would be imported again, whole, beside its first half.
+        let mut last = *b"\n";
+        if offset > 0 {
+            contents
+                .file
+                .seek(std::io::SeekFrom::Start(offset - 1))
+                .and_then(|_| contents.file.read_exact(&mut last))
+                .map_err(describe)?;
+        }
+        if last == *b"\n" {
+            db.execute(
+                "INSERT OR REPLACE INTO log_progress VALUES(?1,?2,?3,?4)",
+                params![
+                    source,
+                    generation,
+                    offset as i64,
+                    hex_digest(&contents.digest)
+                ],
+            )
+        } else {
+            // The next import starts over, which also drops the partial line.
+            db.execute("DELETE FROM log_progress WHERE path=?1", [&source])
+        }
+        .map_err(describe)?;
         db.execute(
             "INSERT OR REPLACE INTO sources VALUES(?1,?2)",
             params![source, fingerprint],
@@ -4480,6 +4542,57 @@ mod tests {
         assert!(
             matches!(search_reply(&service), ArchiveReply::Search { records, .. } if records.len() == 100)
         );
+    }
+
+    #[test]
+    fn appended_log_lines_are_imported_without_reading_the_log_again() {
+        let root = Scratch::new();
+        let path = root.log(b"[12:00] <alice> first\n");
+        let mut db = test_db();
+        let rows = |db: &Connection| -> Vec<(i64, String)> {
+            db.prepare("SELECT seq,json_extract(data,'$.body') FROM records ORDER BY seq")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let append = |line: &[u8]| {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(line)
+                .unwrap();
+        };
+        import(&mut db, &root.0);
+        let first = rows(&db)[0].clone();
+        append(b"[12:01] <alice> second\n");
+        import(&mut db, &root.0);
+        assert_eq!(rows(&db).len(), 2);
+        assert_eq!(rows(&db)[0], first, "the imported part was imported again");
+
+        // The same length rewritten in place, then grown, is another log (#459).
+        let text = fs::read_to_string(&path).unwrap().replace("first", "FIRST");
+        fs::write(&path, text).unwrap();
+        append(b"[12:02] <alice> thi");
+        import(&mut db, &root.0);
+        let bodies =
+            |db: &Connection| -> Vec<String> { rows(db).into_iter().map(|row| row.1).collect() };
+        assert_eq!(bodies(&db), ["FIRST", "second", "thi"]);
+        // A line caught half written must not stay behind beside the whole one.
+        append(b"rd\n");
+        import(&mut db, &root.0);
+        assert_eq!(bodies(&db), ["FIRST", "second", "third"]);
+        // A copy that replaced the file, as rotation does.
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::write(
+            &path,
+            b"[13:00] <alice> rotated\n[13:01] <alice> more\n[13:02] <alice> yet more\n",
+        )
+        .unwrap();
+        import(&mut db, &root.0);
+        assert_eq!(bodies(&db), ["rotated", "more", "yet more"]);
     }
 
     #[test]
