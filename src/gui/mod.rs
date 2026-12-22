@@ -19,6 +19,8 @@ mod logging;
 mod message_ui;
 mod scrollback;
 mod search;
+#[cfg(test)]
+mod session_regressions;
 mod snap;
 pub(crate) mod theme;
 mod types;
@@ -308,6 +310,33 @@ struct PendingHistoryRequest {
     /// raise unread and notifications. Latest-page fallbacks and user-requested
     /// history are never announced (#306).
     announce_arrivals: bool,
+}
+
+/// Most redacted msgids remembered to keep later history pages clean.
+const MAX_REMEMBERED_REDACTIONS: usize = 4096;
+
+/// Recently redacted messages as (canonical target, msgid). A replayed
+/// `REDACT` can precede its original: ahead of it in one page, or in the
+/// newer page of a backwards request (#428).
+#[derive(Default)]
+struct RecentRedactions {
+    ids: std::collections::HashSet<(String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl RecentRedactions {
+    fn insert(&mut self, target: String, msgid: String) {
+        let key = (target, msgid);
+        if !self.ids.insert(key.clone()) {
+            return;
+        }
+        self.order.push_back(key);
+        if self.order.len() > MAX_REMEMBERED_REDACTIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+    }
 }
 
 struct ChatHistoryBatch {
@@ -713,6 +742,7 @@ pub struct Session {
     chathistory_enabled: bool,
     chathistory_limit: Option<usize>,
     chathistory_batches: HashMap<String, ChatHistoryBatch>,
+    redactions: RecentRedactions,
     batch_parents: HashMap<String, String>,
     batch_labels: HashMap<String, String>,
     multiline_batches: HashMap<String, MultilineBatch>,
@@ -950,6 +980,7 @@ impl Session {
             chathistory_enabled: false,
             chathistory_limit: None,
             chathistory_batches: HashMap::new(),
+            redactions: RecentRedactions::default(),
             batch_parents: HashMap::new(),
             batch_labels: HashMap::new(),
             multiline_batches: HashMap::new(),
@@ -3054,9 +3085,16 @@ impl Session {
         };
         let existing = &self.conversations[&key].messages;
         let mut page_ids = std::collections::HashSet::new();
+        // Redacted originals go before anything can archive or show them.
+        let canonical = self.network_support.canonicalize(&key);
         messages.retain(|message| {
             message.msgid.as_ref().is_none_or(|msgid| {
-                existing.server_position(msgid).is_none() && page_ids.insert(msgid.clone())
+                existing.server_position(msgid).is_none()
+                    && page_ids.insert(msgid.clone())
+                    && !self
+                        .redactions
+                        .ids
+                        .contains(&(canonical.clone(), msgid.clone()))
             })
         });
         if batch.request.placement == HistoryPlacement::Append {
@@ -3442,6 +3480,7 @@ impl Session {
         self.events.push(SessionEvent::EndpointChanged);
         self.pending_cycles.clear();
         self.conversations.clear();
+        self.redactions = Default::default();
         self.current_conversation = None;
         self.input_text.clear();
         self.composer = Default::default();
@@ -5101,6 +5140,66 @@ impl Session {
             .push(SessionEvent::ConversationMerged { survivor, retired });
     }
 
+    /// Withdraw a redacted message from everywhere it is kept: the archive
+    /// (and through it search and the text logs), activity, and scrollback.
+    /// `replaying` names the conversation whose history carried the `REDACT`.
+    /// Returns the open tab it applied to and whether a row was removed.
+    fn apply_redaction(
+        &mut self,
+        target: &str,
+        msgid: &str,
+        sender: Option<String>,
+        replaying: Option<String>,
+    ) -> (Option<String>, bool) {
+        // A peer's DM redaction is relayed with our own nick as the target,
+        // exactly like the PRIVMSG it retracts, while the query tab is named
+        // after the peer. Resolve through the negotiated casemapping and
+        // never create a tab here. A replayed one may name a nick we no
+        // longer hold, but a query's history is only ever about that query.
+        let routed = self.strip_status_prefix(target);
+        let name = if self.is_channel_name(routed) {
+            routed.to_string()
+        } else if let Some(replaying) = replaying.filter(|name| !self.is_channel_name(name)) {
+            replaying
+        } else {
+            match sender {
+                Some(sender) if self.identifiers_equal(routed, &self.my_nick) => sender,
+                _ => routed.to_string(),
+            }
+        };
+        let key = self.channel_key(&name);
+        let target = key.clone().unwrap_or(name);
+        self.redactions.insert(
+            self.network_support.canonicalize(&target),
+            msgid.to_string(),
+        );
+        let reference = key
+            .as_deref()
+            .and_then(|key| self.conversations.get(key))
+            .and_then(|channel| {
+                channel
+                    .messages
+                    .server_position(msgid)
+                    .map(|index| &channel.messages[index])
+            })
+            .map(|message| self.live_message_reference(&target, message))
+            .unwrap_or_else(|| identity::MessageRef {
+                conversation: self.conversation_key(&target),
+                archive_id: None,
+                server_msgid: Some(msgid.to_string()),
+                server_time: None,
+            });
+        if let Some(archive) = &self.archive_client {
+            archive.redact_reference(&reference);
+        }
+        self.events.push(SessionEvent::MessageRedacted(reference));
+        let removed = key
+            .as_deref()
+            .and_then(|key| self.conversations.get_mut(key))
+            .is_some_and(|channel| channel.redact_message(msgid));
+        (key, removed)
+    }
+
     fn rename_conversation(&mut self, id: ConversationId, new: &str) {
         let Some(old) = self.target_name(id).map(str::to_owned) else {
             return;
@@ -5177,6 +5276,18 @@ impl Session {
         if let Some(batch_id) = history_batch.as_deref()
             && let Some(event) = self.history_event_message(&msg)
         {
+            // A replayed redaction is applied as well as noted. Ignoring its
+            // sender does not keep the message it withdraws (#428).
+            if let IrcCommand::Redact(target, msgid, _) = &msg.command {
+                let replaying = self
+                    .chathistory_batches
+                    .get(batch_id)
+                    .and_then(|batch| batch.request.correlation.as_ref())
+                    .and_then(|correlation| correlation.owner)
+                    .and_then(|owner| self.target_name(owner))
+                    .map(str::to_owned);
+                self.apply_redaction(target, msgid, msg.get_sender_nick(), replaying);
+            }
             self.queue_chathistory_message(batch_id, event);
             self.scroll_to_bottom = true;
             return;
@@ -5518,47 +5629,11 @@ impl Session {
             }
 
             IrcCommand::Redact(target, msgid, reason) => {
-                // A peer's DM redaction is relayed with our own nick as the
-                // target, exactly like the PRIVMSG it retracts, while the query
-                // tab is named after the peer. Resolve through the negotiated
-                // casemapping and never create a tab here.
-                let routed = self.strip_status_prefix(target);
-                let name = match msg.get_sender_nick() {
-                    Some(sender)
-                        if !self.is_channel_name(routed)
-                            && self.identifiers_equal(routed, &self.my_nick) =>
-                    {
-                        sender
-                    }
-                    _ => routed.to_string(),
-                };
-                let key = self.channel_key(&name);
-                let target = key.clone().unwrap_or(name);
-                let target = target.as_str();
-                let reference = key
-                    .as_deref()
-                    .and_then(|key| self.conversations.get(key))
-                    .and_then(|channel| {
-                        channel
-                            .messages
-                            .server_position(msgid)
-                            .map(|index| &channel.messages[index])
-                    })
-                    .map(|message| self.live_message_reference(target, message))
-                    .unwrap_or_else(|| identity::MessageRef {
-                        conversation: self.conversation_key(target),
-                        archive_id: None,
-                        server_msgid: Some(msgid.clone()),
-                        server_time: None,
-                    });
-                if let Some(archive) = &self.archive_client {
-                    archive.redact_reference(&reference);
-                }
-                self.events.push(SessionEvent::MessageRedacted(reference));
+                let (key, removed) =
+                    self.apply_redaction(target, msgid, msg.get_sender_nick(), None);
                 if let Some(key) = &key
                     && let Some(channel) = self.conversations.get_mut(key)
                 {
-                    let removed = channel.redact_message(msgid);
                     let reason = reason
                         .as_deref()
                         .filter(|reason| !reason.is_empty())

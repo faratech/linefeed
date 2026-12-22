@@ -1,0 +1,212 @@
+//! Session, chat history and membership behaviour, driven by wire lines.
+
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use super::*;
+
+fn session() -> (Session, mpsc::UnboundedReceiver<IrcCommand>) {
+    let mut app = Session::with_settings(Settings {
+        logging_enabled: false,
+        logging_load_history: false,
+        server_host: "irc.example".into(),
+        ..Settings::default()
+    });
+    let (tx, rx) = mpsc::unbounded_channel();
+    app.test_set_sender(tx);
+    app.test_set_connected(true);
+    app.set_session_nick("me".into(), true);
+    (app, rx)
+}
+
+fn feed(app: &mut Session, line: &str) {
+    app.handle_incoming_message(IrcMessage::parse(line).unwrap());
+}
+
+fn tab(app: &mut Session, name: &str) -> ConversationId {
+    let id = app.ensure_target(name);
+    app.conversation_channel_mut(id).unwrap().joined = true;
+    id
+}
+
+fn contents(app: &Session, id: ConversationId) -> Vec<String> {
+    app.conversation_channel(id)
+        .unwrap()
+        .messages
+        .iter()
+        .map(|row| row.content.clone())
+        .collect()
+}
+
+fn holds(app: &Session, id: ConversationId, text: &str) -> bool {
+    contents(app, id).iter().any(|row| row.contains(text))
+}
+
+/// A scratch archive, and whether any file under it holds `text`.
+struct Archive {
+    root: std::path::PathBuf,
+    service: archive::ArchiveService,
+}
+
+impl Archive {
+    fn attach(app: &mut Session, name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "linefeed-session-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let service = archive::ArchiveService::open(&root);
+        // Rows are archived under the active session's network.
+        app.active_session = Some(app.session_from_form().unwrap());
+        app.archive_client = Some(service.client.clone());
+        app.logging_enabled = true;
+        app.log_manager = logging::LogManager::with_test_dir(root.join("logs"));
+        Self { root, service }
+    }
+
+    fn holds(&self, text: &str) -> bool {
+        assert!(self.service.client.flush_barrier(Duration::from_secs(30)));
+        fn search(dir: &std::path::Path, needle: &[u8]) -> bool {
+            std::fs::read_dir(dir).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    search(&path, needle)
+                } else {
+                    std::fs::read(path)
+                        .is_ok_and(|data| data.windows(needle.len()).any(|part| part == needle))
+                }
+            })
+        }
+        search(&self.root, text.as_bytes())
+    }
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn redacted_events(app: &Session) -> Vec<String> {
+    app.events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::MessageRedacted(reference) => reference.server_msgid.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_replayed_redaction_removes_a_message_received_earlier() {
+    let (mut app, _rx) = session();
+    let id = tab(&mut app, "#room");
+    feed(&mut app, "@msgid=a :bob!u@h PRIVMSG #room :hunter2");
+    for line in [
+        ":srv BATCH +r chathistory #room",
+        "@batch=r;msgid=r1;time=2026-01-01T00:00:02.000Z :bob!u@h REDACT #room a :oops",
+        ":srv BATCH -r",
+    ] {
+        feed(&mut app, line);
+    }
+    assert!(!holds(&app, id, "hunter2"), "{:?}", contents(&app, id));
+    assert!(holds(&app, id, "A message in #room was redacted: oops"));
+    assert_eq!(redacted_events(&app), ["a"]);
+}
+
+#[test]
+fn a_redaction_in_the_same_page_keeps_the_text_out_of_scrollback_and_archive() {
+    let original = "@batch=r;msgid=a;time=2026-01-01T00:00:01.000Z :bob!u@h PRIVMSG #room :hunter2";
+    let redaction = "@batch=r;msgid=r1;time=2026-01-01T00:00:02.000Z :bob!u@h REDACT #room a";
+    // Either order: a server may also send the REDACT ahead of its original.
+    for lines in [[original, redaction], [redaction, original]] {
+        let (mut app, _rx) = session();
+        let archive = Archive::attach(&mut app, "same-page");
+        let id = tab(&mut app, "#room");
+        feed(&mut app, ":srv BATCH +r chathistory #room");
+        for line in lines {
+            feed(&mut app, line);
+        }
+        feed(
+            &mut app,
+            "@batch=r;msgid=b;time=2026-01-01T00:00:03.000Z :bob!u@h PRIVMSG #room :kept",
+        );
+        feed(&mut app, ":srv BATCH -r");
+        assert!(!holds(&app, id, "hunter2"), "{:?}", contents(&app, id));
+        assert!(holds(&app, id, "kept"));
+        assert!(archive.holds("kept"));
+        assert!(!archive.holds("hunter2"));
+    }
+}
+
+#[test]
+fn an_older_page_does_not_restore_a_message_redacted_in_a_newer_one() {
+    let (mut app, _rx) = session();
+    let archive = Archive::attach(&mut app, "older-page");
+    let id = tab(&mut app, "#room");
+    for line in [
+        ":srv BATCH +new chathistory #room",
+        "@batch=new;msgid=r1;time=2026-01-01T00:00:09.000Z :bob!u@h REDACT #room a",
+        ":srv BATCH -new",
+        ":srv BATCH +old chathistory #room",
+        "@batch=old;msgid=a;time=2026-01-01T00:00:01.000Z :bob!u@h PRIVMSG #room :hunter2",
+        "@batch=old;msgid=b;time=2026-01-01T00:00:02.000Z :bob!u@h PRIVMSG #room :kept",
+        ":srv BATCH -old",
+    ] {
+        feed(&mut app, line);
+    }
+    assert!(!holds(&app, id, "hunter2"), "{:?}", contents(&app, id));
+    assert!(holds(&app, id, "kept"));
+    assert!(!archive.holds("hunter2"));
+}
+
+#[test]
+fn a_replayed_private_redaction_applies_to_the_query_it_replays() {
+    // A peer's DM redaction names us, under whatever nick we held then, and
+    // our own names the peer. Both belong to the conversation replaying them.
+    for line in [
+        "@batch=r :alice!u@h REDACT me a",
+        "@batch=r :alice!u@h REDACT myoldnick a",
+        "@batch=r :me!u@h REDACT alice a",
+    ] {
+        let (mut app, _rx) = session();
+        let id = tab(&mut app, "alice");
+        // The same msgid elsewhere is another conversation's message.
+        let other = tab(&mut app, "#room");
+        feed(&mut app, "@msgid=a :alice!u@h PRIVMSG me :hunter2");
+        feed(&mut app, "@msgid=a :alice!u@h PRIVMSG #room :unrelated");
+        for wire in [":srv BATCH +r chathistory alice", line, ":srv BATCH -r"] {
+            feed(&mut app, wire);
+        }
+        assert!(
+            !holds(&app, id, "hunter2"),
+            "{line}: {:?}",
+            contents(&app, id)
+        );
+        assert!(holds(&app, other, "unrelated"), "{line}");
+        assert!(!holds(&app, ensure(&app, "alice"), "hunter2"), "{line}");
+    }
+}
+
+fn ensure(app: &Session, name: &str) -> ConversationId {
+    app.id_for_target(name).unwrap()
+}
+
+#[test]
+fn a_replayed_redaction_from_an_ignored_sender_still_removes_the_message() {
+    let (mut app, _rx) = session();
+    let id = tab(&mut app, "#room");
+    feed(&mut app, "@msgid=a :bob!u@h PRIVMSG #room :hunter2");
+    app.ignore_list = vec!["mod".into()];
+    app.update_cached_lowercase();
+    for line in [
+        ":srv BATCH +r chathistory #room",
+        "@batch=r :mod!u@h REDACT #room a",
+        ":srv BATCH -r",
+    ] {
+        feed(&mut app, line);
+    }
+    assert!(!holds(&app, id, "hunter2"));
+}
