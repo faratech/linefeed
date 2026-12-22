@@ -92,6 +92,13 @@ class PublicationTests(unittest.TestCase):
                         run.assert_called_once_with("gh", "release", "edit", "v1.2.3", "--repo",
                                                     "faratech/linefeed", "--draft=false", "--latest")
 
+    def test_winget_publishes_the_dispatched_tag_not_the_branch(self):
+        # The action defaults its release tag to the ref the workflow was
+        # started from, which is main for a manual dispatch (#455).
+        workflow = (SCRIPT.parents[1] / "workflows/publish-release.yml").read_text(encoding="utf-8")
+        step = workflow.split("uses: vedantmgoyal2009/winget-releaser@", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("release-tag: ${{ inputs.tag }}", step)
+
 
 if __name__ == "__main__":
     unittest.main()
