@@ -283,6 +283,32 @@ where
     connect_first_reachable(&addrs, deadline, shares, connect).await
 }
 
+/// The probe's connect budget is only a couple of seconds, so a silent first
+/// address is given up on much sooner than a real connection would (#430).
+const STS_PROBE_ATTEMPT_SHARES: AttemptShares = AttemptShares {
+    cap: Duration::from_millis(600),
+    floor: Duration::from_millis(200),
+};
+
+/// Connect the STS probe to the first of `addrs` that answers, with the same
+/// per-address fallback as the real connection: without it a dead first
+/// address hid the policy, and the real connection then sent PASS in
+/// plaintext to an address further down the list (#430). A third of the time
+/// left until `deadline` is kept for the CAP exchange.
+async fn connect_sts_probe<T, F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+    connect: F,
+) -> std::io::Result<T>
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let now = tokio::time::Instant::now();
+    let connect_by = now + deadline.saturating_duration_since(now) * 2 / 3;
+    connect_first_reachable(addrs, connect_by, STS_PROBE_ATTEMPT_SHARES, connect).await
+}
+
 /// Watch the command channel while a connection phase is otherwise blocked.
 /// A queued QUIT or a closed channel is cancellation; other commands are kept
 /// in order and delivered once registration succeeds.
@@ -797,6 +823,19 @@ fn parse_sts_value(value: &str) -> (Option<u16>, Option<u64>) {
 fn sts_policy_target(value: &str, current_port: u16) -> Option<(u16, u64)> {
     let (advertised_port, duration) = parse_sts_value(value);
     duration.map(|duration| (advertised_port.unwrap_or(current_port), duration))
+}
+
+/// Apply a stored STS policy to the profile about to connect. The policy
+/// port is where an insecure connection is upgraded to; a profile that already
+/// uses TLS may name another service on the same host (a bouncer, say), and
+/// keeps its port so its credentials go where it said (#429). Either way the
+/// certificate must be valid.
+fn apply_sts_policy(config: &mut ServerConfig, policy_port: u16) {
+    if !config.use_tls {
+        config.port = policy_port;
+    }
+    config.use_tls = true;
+    config.accept_invalid_certs = false;
 }
 
 /// A plaintext connection's own CAP LS advertised STS. The IRCv3 STS rules
@@ -1372,9 +1411,7 @@ impl IrcClient {
         // STS parsing and probing have focused unit coverage below.
         if !cfg!(test) {
             if let Some(policy) = active_sts_policy(&self.config.host) {
-                self.config.use_tls = true;
-                self.config.accept_invalid_certs = false;
-                self.config.port = policy.port;
+                apply_sts_policy(&mut self.config, policy.port);
             } else if !self.config.use_tls
                 && let Some(port) = Self::probe_sts_upgrade(
                     &self.config.host,
@@ -1571,11 +1608,13 @@ impl IrcClient {
             _ = wait_for_disconnect(outgoing_rx, pending_commands) => {
                 return Err("Connection cancelled during STS probe".into());
             }
-            result = tokio::time::timeout_at(deadline, TcpStream::connect((host, port))) => {
-                match result {
-                    Ok(Ok(stream)) => stream,
-                    _ => return Ok(None),
-                }
+            result = async {
+                let lookup = tokio::net::lookup_host((host, port));
+                let addrs: Vec<_> = tokio::time::timeout_at(deadline, lookup).await.ok()?.ok()?.collect();
+                connect_sts_probe(&addrs, deadline, TcpStream::connect).await.ok()
+            } => match result {
+                Some(stream) => stream,
+                None => return Ok(None),
             }
         };
         Self::probe_sts_over(stream, deadline, incoming_tx, outgoing_rx, pending_commands).await
@@ -2281,12 +2320,11 @@ impl IrcClient {
                     if available_tokens.contains_key("znc.in/self-message") {
                         caps_to_request.push("znc.in/self-message");
                     }
-                    if available_tokens.contains_key("znc.in/playback")
-                        && available_tokens.contains_key("batch")
-                        && !available_tokens.contains_key("draft/chathistory")
-                    {
-                        caps_to_request.push("znc.in/playback");
-                    }
+                    // znc.in/playback is deliberately not requested: it
+                    // makes the playback module drop the lines ZNC replays on
+                    // attach, and with AutoClearChanBuffer (the default) ZNC
+                    // clears the buffer anyway, before any PLAY could ask for
+                    // it (#441). Without it ZNC replays everything itself.
                 }
             }
         }
@@ -3390,6 +3428,137 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
         }
+    }
+
+    /// #430: a first address that never answers must leave the probe time to
+    /// reach the next one and read the policy from it.
+    #[test]
+    fn a_silent_first_address_does_not_hide_the_sts_policy() {
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream
+                    .write_all(b":srv CAP * LS :sts=port=6697,duration=60\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+            // Never dialled: the connector below leaves it unanswered.
+            let dead: std::net::SocketAddr = "192.0.2.1:6667".parse().unwrap();
+            let deadline = tokio::time::Instant::now() + STS_PROBE_TIMEOUT;
+            let stream = connect_sts_probe(&[dead, live], deadline, |addr| async move {
+                if addr == dead {
+                    std::future::pending::<()>().await;
+                }
+                TcpStream::connect(addr).await
+            })
+            .await
+            .expect("the live address is reached");
+
+            let (incoming_tx, _incoming_rx) = mpsc::channel(4);
+            let (_command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let port = IrcClient::probe_sts_over(
+                stream,
+                deadline,
+                &incoming_tx,
+                &mut command_rx,
+                &mut VecDeque::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(port, Some(6697));
+            server.await.unwrap();
+        });
+    }
+
+    /// #441: a ZNC connection must leave the buffer replay to ZNC. Holding
+    /// znc.in/playback suppresses it, whether or not PLAY is ever sent.
+    #[test]
+    fn znc_connections_do_not_suppress_the_buffer_replay() {
+        test_runtime().block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_read = BufReader::new(client_read);
+            let (server_read, mut server_write) = tokio::io::split(server_io);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_read);
+                server_write
+                    .write_all(
+                        b":znc CAP * LS :batch server-time znc.in/playback znc.in/self-message\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut requested = Vec::new();
+                loop {
+                    let line = read_wire_line(&mut reader).await;
+                    if let Some(caps) = line.strip_prefix("CAP REQ :") {
+                        requested.extend(caps.split_whitespace().map(str::to_string));
+                        let ack = format!(":znc CAP * ACK :{caps}\r\n");
+                        server_write.write_all(ack.as_bytes()).await.unwrap();
+                    } else if line == "CAP END" {
+                        break;
+                    }
+                }
+                server_write
+                    .write_all(b":znc 001 alice :Welcome\r\n")
+                    .await
+                    .unwrap();
+                requested
+            });
+            let client = IrcClient::new(ServerConfig {
+                nick: "alice".into(),
+                password: Some("secret".into()),
+                bouncer: Some(crate::irc::bouncer::BouncerBinding {
+                    provider: crate::irc::bouncer::BouncerProvider::Znc,
+                    account: "alice".into(),
+                    network: "libera".into(),
+                    client_id: "test".into(),
+                }),
+                ..ServerConfig::default()
+            });
+            let (msg_tx, _msg_rx) = mpsc::channel(100);
+            let (_nick_tx, mut nick_rx) = mpsc::unbounded_channel::<String>();
+            client
+                .send_registration(&mut client_write, &mut client_read, &msg_tx, &mut nick_rx)
+                .await
+                .unwrap();
+            let requested = server.await.unwrap();
+            assert!(requested.iter().any(|cap| cap == "znc.in/self-message"));
+            assert!(
+                !requested.iter().any(|cap| cap == "znc.in/playback"),
+                "{requested:?}"
+            );
+        });
+    }
+
+    /// STS only governs upgrading insecure connections: a TLS profile for
+    /// another service on the same host (a bouncer, say) must keep its port,
+    /// or its credentials go to the ircd instead (#429).
+    #[test]
+    fn a_stored_sts_policy_redirects_only_a_plaintext_profile() {
+        let mut bouncer = ServerConfig {
+            port: 6501,
+            use_tls: true,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut bouncer, 6697);
+        assert_eq!(bouncer.port, 6501);
+        assert!(bouncer.use_tls);
+        assert!(!bouncer.accept_invalid_certs);
+
+        let mut plain = ServerConfig {
+            port: 6667,
+            use_tls: false,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut plain, 6697);
+        assert_eq!(plain.port, 6697);
+        assert!(plain.use_tls);
+        assert!(!plain.accept_invalid_certs);
     }
 
     #[test]
