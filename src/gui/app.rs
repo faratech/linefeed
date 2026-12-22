@@ -4486,6 +4486,45 @@ mod tests {
             .collect()
     }
 
+    /// Run with `cargo test --release --locked timed_busy_sidebar -- --ignored --nocapture`.
+    /// Counting unread mentions for a sidebar of busy background channels,
+    /// which happens for every conversation on every frame.
+    #[test]
+    #[ignore = "local benchmark, wall time depends on build and machine"]
+    fn timed_busy_sidebar() {
+        let mut app = test_app();
+        app.sessions[0].show_connect_dialog = false;
+        for tab in 0..80 {
+            let id = app.sessions[0].ensure_history_target(&format!("#busy{tab}"));
+            let channel = app.sessions[0].conversations.channel_mut(id).unwrap();
+            for line in 0..1000 {
+                let mut row = ChatMessage::new_fmt("bob", &format!("line {line}"), "short");
+                row.counts_unread = true;
+                row.is_highlight = line % 250 == 0;
+                channel.messages.push_back(row);
+            }
+            channel.unread = 1500;
+        }
+        app.sync_windows();
+        let count = |app: &App| -> usize {
+            app.sessions[0]
+                .conversations
+                .values()
+                .map(super::super::Channel::unread_mentions)
+                .sum()
+        };
+        assert_eq!(count(&app), 320);
+        let mut samples: Vec<_> = (0..15)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                std::hint::black_box(count(&app));
+                start.elapsed()
+            })
+            .collect();
+        samples.sort();
+        eprintln!("80 busy channels, one count of each: {:?}", samples[7]);
+    }
+
     fn frame(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
         let mut output = ctx.run_ui(
             egui::RawInput {

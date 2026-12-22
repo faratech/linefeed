@@ -10146,6 +10146,67 @@ pub(crate) mod tests {
         );
     }
 
+    /// Run with `cargo test --release --locked timed_scrollback_resize -- --ignored --nocapture`.
+    /// Frame time of a full tab at a steady width and while the width changes.
+    #[test]
+    #[ignore = "local benchmark, wall time depends on build and machine"]
+    fn timed_scrollback_resize() {
+        for rows in [1_000usize, 10_000] {
+            let mut app = test_app();
+            let mut channel = Channel::new();
+            for i in 0..rows {
+                let text = if i % 5 == 0 {
+                    format!(
+                        "message {i}: {}",
+                        "a longer line that has to wrap ".repeat(6)
+                    )
+                } else {
+                    format!("message {i}: some channel chatter")
+                };
+                channel.messages.push_back(ChatMessage::new_fmt(
+                    if i % 2 == 0 { "alice" } else { "bob" },
+                    &text,
+                    "short",
+                ));
+            }
+            app.conversations.insert("#chan".to_string(), channel);
+            app.select_target("#chan");
+            let ctx = egui::Context::default();
+            let frame = |width: f32| {
+                let start = std::time::Instant::now();
+                let mut measured = 0;
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 700.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            measured += app.draw_scrollback(ui, 650.0).measured;
+                        });
+                    },
+                )
+                .textures_delta
+                .clear();
+                (start.elapsed(), measured)
+            };
+            frame(1100.0);
+            let mut steady: Vec<_> = (0..15).map(|_| frame(1100.0)).collect();
+            let mut resizing: Vec<_> = (1..=15)
+                .map(|step| frame(1100.0 - step as f32 * 4.0))
+                .collect();
+            steady.sort();
+            resizing.sort();
+            eprintln!(
+                "{rows} rows: steady {:?} ({} measured), resizing {:?} ({} measured)",
+                steady[7].0, steady[7].1, resizing[7].0, resizing[7].1
+            );
+        }
+    }
+
     #[test]
     fn scrollback_virtualizes_large_history() {
         let mut app = test_app();

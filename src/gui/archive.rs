@@ -3620,6 +3620,69 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    /// Run with `cargo test --release --locked timed_archive_startup -- --ignored --nocapture`.
+    /// How long a launch takes to finish indexing an archive that did not
+    /// change, then one whose last session was not closed cleanly.
+    #[test]
+    #[ignore = "local benchmark, wall time depends on build and machine"]
+    fn timed_archive_startup() {
+        const ROWS: usize = 50_000;
+        fn indexed(service: &ArchiveService) -> Duration {
+            let start = std::time::Instant::now();
+            while service.client.status().indexing {
+                assert!(service.client.status().error.is_none());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            start.elapsed()
+        }
+        fn close(mut service: ArchiveService) {
+            assert!(service.client.flush_barrier(Duration::from_secs(600)));
+            service.client.stop.store(true, Ordering::SeqCst);
+            service.worker.take().unwrap().join().unwrap();
+        }
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        let start = std::time::Instant::now();
+        for index in 0..ROWS {
+            let row = dated(
+                &format!("#room{}", index % 20),
+                &format!("Update {index} for the release checklist, please check the build logs."),
+                &format!("id{index}"),
+                1_700_000_000_000 + index as i64 * 1000,
+            );
+            while !service.client.upsert(row.clone()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        close(service);
+        eprintln!("live indexing of {ROWS} messages: {:?}", start.elapsed());
+        let service = ArchiveService::open(&root.0);
+        eprintln!("unchanged launch: {:?}", indexed(&service));
+        assert_eq!(service.client.status().records, ROWS);
+        close(service);
+        let journal = fs::read_dir(root.0.join("archive"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .max_by_key(|path| fs::metadata(path).unwrap().len())
+            .unwrap();
+        let mut extra = serde_json::to_vec(&JournalEvent::Upsert {
+            record: Box::new(dated("#room0", "after the last flush", "late", 1)),
+        })
+        .unwrap();
+        extra.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(journal)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+        let service = ArchiveService::open(&root.0);
+        eprintln!("launch after an unclean exit: {:?}", indexed(&service));
+        assert_eq!(service.client.status().records, ROWS + 1);
+        close(service);
+    }
     fn import(db: &mut Connection, root: &Path) {
         let (_tx, rx) = mpsc::sync_channel(4);
         let (reply, _) = mpsc::channel();
