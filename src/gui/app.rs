@@ -6880,6 +6880,55 @@ mod tests {
     }
 
     #[test]
+    fn dialogs_stay_above_the_active_chat_window() {
+        type Open = fn(&mut App);
+        let dialogs: [(&str, egui::Id, Open); 4] = [
+            ("Activity", egui::Id::unique("linefeed_activity"), |app| {
+                app.toggle_activity(None)
+            }),
+            ("History search", egui::Id::unique(Some("History search")), |app| {
+                app.search.open = true
+            }),
+            (
+                "Historical context",
+                egui::Id::unique(Some("Historical context")),
+                |app| {
+                    app.open_archive_context(super::super::identity::MessageRef {
+                        conversation: app.sessions[0].conversation_key("#rust"),
+                        archive_id: None,
+                        server_msgid: Some("parent".into()),
+                        server_time: None,
+                    })
+                },
+            ),
+            ("File sharing", egui::Id::unique("File transfers"), |app| {
+                app.uploads.open = true
+            }),
+        ];
+        for (name, id, open) in dialogs {
+            let (mut app, rust) = rust_with_topic("Rust talk");
+            app.windows.mode = LayoutMode::Floating;
+            let ctx = egui::Context::default();
+            settled(&mut app, &ctx, 1024.0);
+            open(&mut app);
+            for _ in 0..3 {
+                settled(&mut app, &ctx, 1024.0);
+            }
+            let dialog = ctx
+                .memory(|memory| memory.area_rect(id))
+                .unwrap_or_else(|| panic!("{name} is open"));
+            let chat = app.windows.get(&rust).unwrap().child_rect.unwrap();
+            let overlap = dialog.intersect(chat);
+            assert!(overlap.is_positive(), "{name}: {dialog:?} {chat:?}");
+            assert_eq!(
+                ctx.layer_id_at(overlap.center()).map(|layer| layer.id),
+                Some(id),
+                "{name} is in front of the chat window"
+            );
+        }
+    }
+
+    #[test]
     fn activating_a_window_brings_it_above_the_ones_covering_it() {
         let (mut app, _rx_a, _rx_b) = two_networks();
         app.windows.mode = LayoutMode::Floating;

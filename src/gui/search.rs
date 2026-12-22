@@ -381,6 +381,8 @@ impl App {
             let mut reveal = None;
             let mut next = false;
             egui::Window::new("History search")
+                // Above the chat window that is raised every frame (#435).
+                .order(egui::Order::Foreground)
                 .open(&mut open)
                 .default_size(egui::vec2(680.0, 500.0))
                 .max_size(
@@ -557,6 +559,8 @@ impl App {
             let mut reveal_parent = None;
             let reference = reference.clone();
             egui::Window::new("Historical context")
+                // Above the chat window that is raised every frame (#435).
+                .order(egui::Order::Foreground)
                 .open(&mut open)
                 .default_size(egui::vec2(700.0, 460.0))
                 .max_size(

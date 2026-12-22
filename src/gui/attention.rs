@@ -357,6 +357,8 @@ impl App {
         let mut navigate = None;
         egui::Window::new("Activity")
             .id(egui::Id::unique("linefeed_activity"))
+            // Above the chat window that is raised every frame (#435).
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .default_size([420.0, 420.0])
             .min_size([120.0, 80.0])
