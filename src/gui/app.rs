@@ -7257,6 +7257,75 @@ mod tests {
         assert!(timeline.anchor.as_ref().is_some_and(|a| !a.at_bottom));
     }
 
+    /// How many widgets one frame builds whose name holds `needle`, as a
+    /// screen reader is told of them, scrolled into view or not.
+    fn built_with(app: &mut App, ctx: &egui::Context, needle: &str) -> usize {
+        ctx.enable_accesskit();
+        let output = frame(app, ctx);
+        let update = output.platform_output.accesskit_update.unwrap();
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label()
+                    .or_else(|| node.value())
+                    .is_some_and(|name| name.contains(needle))
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_long_activity_list_lays_out_only_the_rows_in_view() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        for number in 0..1000 {
+            feed(&mut app, 0, &format!(":bob!u@h PRIVMSG me :entry {number}"));
+        }
+        app.process_events();
+        app.sync_windows();
+        assert_eq!(app.activity.items.len(), 1000);
+        app.toggle_activity(None);
+        let ctx = egui::Context::default();
+        settled(&mut app, &ctx, 1024.0);
+        let rows = built_with(&mut app, &ctx, "PM PM from bob");
+        assert!((1..60).contains(&rows), "{rows} rows built");
+    }
+
+    #[test]
+    fn channel_info_lays_out_only_the_members_in_view() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let names: Vec<String> = (0..2000)
+            .map(|number| format!("member{number:04}"))
+            .collect();
+        for chunk in names.chunks(40) {
+            feed(
+                &mut app,
+                0,
+                &format!(":srv 353 me = #rust :{}", chunk.join(" ")),
+            );
+        }
+        feed(&mut app, 0, ":srv 366 me #rust :End of /NAMES list.");
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        app.user_activate(rust);
+        app.sessions[0].show_channel_info = true;
+        app.sessions[0].channel_info_target = rust.conversation;
+        let ctx = egui::Context::default();
+        let painted = settled(&mut app, &ctx, 1024.0);
+        let header = painted
+            .texts
+            .iter()
+            .find(|(text, _, _)| text.starts_with("Users ("))
+            .expect("the dialog lists users")
+            .1
+            .center();
+        click(&mut app, &ctx, 1024.0, header);
+        for _ in 0..20 {
+            settled(&mut app, &ctx, 1024.0);
+        }
+        // The people list beside the chat shows its own handful.
+        let members = built_with(&mut app, &ctx, "member");
+        assert!((1..120).contains(&members), "{members} members built");
+    }
+
     #[test]
     fn activating_a_window_brings_it_above_the_ones_covering_it() {
         let (mut app, _rx_a, _rx_b) = two_networks();
