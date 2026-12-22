@@ -283,30 +283,56 @@ where
     connect_first_reachable(&addrs, deadline, shares, connect).await
 }
 
-/// The probe's connect budget is only a couple of seconds, so a silent first
-/// address is given up on much sooner than a real connection would (#430).
-const STS_PROBE_ATTEMPT_SHARES: AttemptShares = AttemptShares {
-    cap: Duration::from_millis(600),
-    floor: Duration::from_millis(200),
-};
+/// How long the STS probe gives an address before trying the next beside it.
+const STS_PROBE_STAGGER: Duration = Duration::from_millis(250);
 
-/// Connect the STS probe to the first of `addrs` that answers, with the same
-/// per-address fallback as the real connection: without it a dead first
-/// address hid the policy, and the real connection then sent PASS in
-/// plaintext to an address further down the list (#430). A third of the time
-/// left until `deadline` is kept for the CAP exchange.
+/// Connect the STS probe to whichever of `addrs` answers first. A dead first
+/// address must not hide the policy (#430), and neither may a slow link: the
+/// real connection waits much longer than the probe can, and would then send
+/// PASS in plaintext. So the addresses are raced, each started shortly after
+/// the one before, and none is given up on until `deadline`.
 async fn connect_sts_probe<T, F, Fut>(
     addrs: &[std::net::SocketAddr],
     deadline: tokio::time::Instant,
-    connect: F,
+    mut connect: F,
 ) -> std::io::Result<T>
 where
     F: FnMut(std::net::SocketAddr) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<T>>,
 {
-    let now = tokio::time::Instant::now();
-    let connect_by = now + deadline.saturating_duration_since(now) * 2 / 3;
-    connect_first_reachable(addrs, connect_by, STS_PROBE_ATTEMPT_SHARES, connect).await
+    let mut waiting = addrs.iter();
+    let mut attempts = Vec::new();
+    let mut last_error = std::io::ErrorKind::AddrNotAvailable.into();
+    loop {
+        if let Some(addr) = waiting.next() {
+            attempts.push(Box::pin(connect(*addr)));
+        } else if attempts.is_empty() {
+            return Err(last_error);
+        }
+        let next = if waiting.len() == 0 {
+            deadline
+        } else {
+            deadline.min(tokio::time::Instant::now() + STS_PROBE_STAGGER)
+        };
+        let any = std::future::poll_fn(|cx| {
+            for index in 0..attempts.len() {
+                if let std::task::Poll::Ready(result) = attempts[index].as_mut().poll(cx) {
+                    drop(attempts.swap_remove(index));
+                    return std::task::Poll::Ready(result);
+                }
+            }
+            std::task::Poll::Pending
+        });
+        match tokio::time::timeout_at(next, any).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            // Refused: the next address need not wait its turn.
+            Ok(Err(error)) => last_error = error,
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Watch the command channel while a connection phase is otherwise blocked.
@@ -3470,6 +3496,61 @@ mod tests {
             .unwrap();
             assert_eq!(port, Some(6697));
             server.await.unwrap();
+        });
+    }
+
+    /// A slow link must not hide the policy either: PASS would follow in
+    /// plaintext. No address may be given up on while there is time left.
+    #[test]
+    fn slow_addresses_do_not_hide_the_sts_policy() {
+        test_runtime().block_on(async {
+            let addrs: Vec<std::net::SocketAddr> = (1..=8)
+                .map(|n| format!("192.0.2.{n}:6667").parse().unwrap())
+                .collect();
+            for count in [1, 3, 8] {
+                let deadline = tokio::time::Instant::now() + STS_PROBE_TIMEOUT;
+                let reached = connect_sts_probe(&addrs[..count], deadline, |addr| async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    Ok(addr)
+                })
+                .await;
+                assert_eq!(reached.ok(), Some(addrs[0]), "with {count} addresses");
+            }
+        });
+    }
+
+    /// Refusals move on at once, and the probe ends with its deadline.
+    #[test]
+    fn the_sts_probe_skips_refusals_and_ends_on_time() {
+        test_runtime().block_on(async {
+            let addrs: Vec<std::net::SocketAddr> = (1..=20)
+                .map(|n| format!("192.0.2.{n}:6667").parse().unwrap())
+                .collect();
+            let live = addrs[19];
+            let started = tokio::time::Instant::now();
+            let reached =
+                connect_sts_probe(&addrs, started + STS_PROBE_TIMEOUT, |addr| async move {
+                    if addr == live {
+                        Ok(addr)
+                    } else {
+                        Err(std::io::ErrorKind::ConnectionRefused.into())
+                    }
+                })
+                .await;
+            assert_eq!(reached.ok(), Some(live));
+            assert!(started.elapsed() < STS_PROBE_STAGGER);
+
+            let started = tokio::time::Instant::now();
+            let budget = Duration::from_millis(600);
+            let silent = |_| std::future::pending::<std::io::Result<()>>();
+            let reached = connect_sts_probe(&addrs, started + budget, silent).await;
+            assert_eq!(reached.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < budget * 2);
+            assert!(
+                connect_sts_probe(&[], started + budget, silent)
+                    .await
+                    .is_err()
+            );
         });
     }
 
