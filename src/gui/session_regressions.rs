@@ -335,3 +335,38 @@ fn requested_history_cannot_grow_a_tab_without_bound() {
     assert_eq!(len(&app, id), 100 + HISTORY_OVERFLOW_ROWS);
     assert!(holds(&app, id, "Scrollback is full"));
 }
+
+fn members(app: &Session, id: ConversationId) -> Vec<String> {
+    app.conversation_channel(id)
+        .unwrap()
+        .users()
+        .iter()
+        .map(|user| user.nick.clone())
+        .collect()
+}
+
+fn names(app: &mut Session, list: &str) {
+    feed(app, &format!(":srv 353 me = #room :{list}"));
+}
+
+#[test]
+fn quitting_during_a_names_reply_leaves_no_ghost() {
+    let (mut app, _rx) = session();
+    let id = tab(&mut app, "#room");
+    names(&mut app, "me alice bob");
+    feed(&mut app, ":alice!u@h QUIT :bye");
+    feed(&mut app, ":srv 366 me #room :End of /NAMES list");
+    assert_eq!(members(&app, id), ["bob", "me"]);
+    // Nobody had been shown, so there is nobody to announce.
+    assert!(!holds(&app, id, "alice has quit"));
+}
+
+#[test]
+fn renaming_during_a_names_reply_keeps_the_new_nick() {
+    let (mut app, _rx) = session();
+    let id = tab(&mut app, "#room");
+    names(&mut app, "me alice");
+    feed(&mut app, ":alice!u@h NICK alicia");
+    feed(&mut app, ":srv 366 me #room :End of /NAMES list");
+    assert_eq!(members(&app, id), ["alicia", "me"]);
+}

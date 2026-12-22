@@ -5115,8 +5115,10 @@ impl Session {
         for channel in self.conversations.values_mut() {
             if channel.has_user(old_nick) {
                 channel.push_trimmed(sys_msg.clone(), max);
-                channel.rename_user(old_nick, new_nick);
             }
+            // Unconditional: a NAMES reply still arriving may list the old
+            // nick before the member list does (#451).
+            channel.rename_user(old_nick, new_nick);
         }
         let old_identity_key = self.network_support.canonicalize(old_nick);
         let new_key = self.network_support.canonicalize(new_nick);
@@ -6096,16 +6098,13 @@ impl Session {
                 // Remove user from all channels, optionally show quit message
                 let max = self.max_scrollback;
                 for channel in self.conversations.values_mut() {
-                    if channel.has_user(&sender) {
-                        if !self.hide_join_part {
-                            let sys_msg = ChatMessage::system(&format!(
-                                "{} has quit ({})",
-                                sender, reason_str
-                            ));
-                            channel.push_trimmed(sys_msg, max);
-                        }
-                        channel.remove_user(&sender);
+                    if !self.hide_join_part && channel.has_user(&sender) {
+                        let sys_msg =
+                            ChatMessage::system(&format!("{} has quit ({})", sender, reason_str));
+                        channel.push_trimmed(sys_msg, max);
                     }
+                    // Unconditional, for a NAMES reply still arriving (#451).
+                    channel.remove_user(&sender);
                 }
                 // Evict orphaned identities instead of retaining them
                 // offline forever; monitored / still-present users are
