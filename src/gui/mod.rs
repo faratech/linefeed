@@ -566,6 +566,8 @@ pub struct Session {
     automation: std::sync::Arc<automation::AutomationConfig>,
     macro_jobs: VecDeque<automation::MacroJob>,
     queries: queries::Queries,
+    /// Between the server's welcome and the end of its message of the day.
+    greeting: bool,
     next_macro_at: std::time::Instant,
     automation_send_failed: bool,
     account_history: auth_history::AccountHistory,
@@ -843,6 +845,7 @@ impl Session {
             automation: std::sync::Arc::new(automation::AutomationConfig::default()),
             macro_jobs: VecDeque::new(),
             queries: Default::default(),
+            greeting: false,
             next_macro_at: std::time::Instant::now(),
             automation_send_failed: false,
             account_history: auth_history::AccountHistory::default(),
@@ -6940,6 +6943,7 @@ impl Session {
                     return;
                 }
                 self.nick_retry_attempts = 0;
+                self.greeting = true;
                 // Clear any lag reading left over from a previous connection.
                 self.lag_ms = None;
                 if let Some(nick) = params.first() {
@@ -7269,6 +7273,7 @@ impl Session {
             }
 
             RPL_MOTD | RPL_MOTDSTART | RPL_ENDOFMOTD => {
+                self.greeting &= num != RPL_ENDOFMOTD;
                 if let Some(text) = params.last() {
                     self.add_server_message(ChatMessage::system(text));
                 }
@@ -7978,13 +7983,29 @@ impl Session {
             }
 
             _ => {
-                // Show other numerics in current window for visibility
+                // Show other numerics in current window for visibility, except
+                // the server's greeting: nobody asked for it there (#477).
+                let greeted = self.greeting
+                    && matches!(
+                        num,
+                        RPL_YOURHOST
+                            | RPL_CREATED
+                            | RPL_MYINFO
+                            | 42 // RPL_YOURID
+                            | 250..=255 // LUSERS counts
+                            | 265..=266
+                            | 396 // RPL_HOSTHIDDEN
+                            | ERR_NOMOTD
+                    );
+                self.greeting &= num != ERR_NOMOTD;
                 let text = params.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
                 if !text.is_empty() {
-                    self.add_message_to_current(ChatMessage::system(&format!(
-                        "[{}] {}",
-                        num, text
-                    )));
+                    let row = ChatMessage::system(&format!("[{}] {}", num, text));
+                    if greeted {
+                        self.add_server_message(row);
+                    } else {
+                        self.add_message_to_current(row);
+                    }
                 }
             }
         }
@@ -11066,6 +11087,56 @@ pub(crate) mod tests {
             app.update_session().tabs,
             vec![("#sec".to_string(), Some("new-key".to_string()), true)]
         );
+    }
+
+    /// What a server says by itself after registration is not an answer to
+    /// anything asked in the open channel (#477).
+    #[test]
+    fn the_greeting_stays_out_of_the_open_channel() {
+        let mut app = Session::default();
+        let _rx = test_registration_transport(&mut app);
+        let mut channel = Channel::new();
+        channel.joined = true;
+        app.conversations.insert("#chan".into(), channel);
+        app.select_target("#chan");
+        let shown = |app: &Session, text: &str| {
+            let has = |row: &ChatMessage| row.content.contains(text);
+            (
+                app.conversations
+                    .get("#chan")
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .any(has),
+                app.server_messages.iter().any(has),
+            )
+        };
+        let say = |app: &mut Session, num: u16, text: &str| {
+            app.handle_numeric(num, &["me".into(), text.into()]);
+        };
+        say(&mut app, RPL_WELCOME, "welcome");
+        for (num, text) in [
+            (RPL_YOURHOST, "Your host is"),
+            (RPL_CREATED, "This server was created"),
+            (RPL_MYINFO, "ircd-1.0"),
+            (251, "There are 40 users"),
+            (265, "Current local users"),
+        ] {
+            say(&mut app, num, text);
+            assert_eq!(shown(&app, text), (false, true), "{num}");
+        }
+        // Anything else still shows where the user is looking.
+        say(&mut app, 481, "Permission denied");
+        assert_eq!(shown(&app, "Permission denied"), (true, false));
+        // Either end of the greeting; after it, these answer a command.
+        for (end, text) in [(RPL_ENDOFMOTD, "End of MOTD"), (ERR_NOMOTD, "No MOTD")] {
+            app.greeting = true;
+            say(&mut app, end, text);
+            assert_eq!(shown(&app, text), (false, true), "{end}");
+            let asked = format!("There are 41 users, {end}");
+            say(&mut app, 251, &asked);
+            assert_eq!(shown(&app, &asked), (true, false), "{end}");
+        }
     }
 
     #[test]
