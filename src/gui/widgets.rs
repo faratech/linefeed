@@ -152,12 +152,21 @@ pub(crate) fn list_row_at_height(
     label: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
+    list_row_sensing(ui, height, selected, label, egui::Sense::click(), add)
+}
+
+/// `list_row_at_height` for a list that decides which rows take focus.
+pub(crate) fn list_row_sensing(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    label: &str,
+    sense: egui::Sense,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let palette = theme::palette(ui.ctx());
     let radius = theme::metrics(ui.ctx()).radius as f32;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::click(),
-    );
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), sense);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     if selected {
         ui.painter().rect_filled(rect, radius, palette.active_row());

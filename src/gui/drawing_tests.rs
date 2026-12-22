@@ -732,3 +732,63 @@ fn the_narrow_people_list_closes_on_escape_and_outside_clicks() {
     );
     assert!(!on_screen(&shown, "zed"), "a click outside left it open");
 }
+
+#[test]
+fn arrows_walk_the_whole_people_list_and_tab_leaves_it() {
+    let mut app = session();
+    let mut channel = Channel::new();
+    channel.joined = true;
+    for n in 0..200 {
+        channel.add_user(&format!("user{n:03}"), super::types::UserMode::Normal);
+    }
+    app.conversations.insert("#chan".to_string(), channel);
+    app.select_target("#chan");
+    let ctx = egui::Context::default();
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), window);
+    assert!(!on_screen(&shown, "user060"), "the list fits on one screen");
+    let press = |app: &mut Session, key: egui::Key, modifiers: egui::Modifiers| {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        painted(app, &ctx, 900.0, vec![event], window);
+        // Let the scroll settle before the next key.
+        for _ in 0..20 {
+            painted(app, &ctx, 900.0, Vec::new(), window);
+        }
+        painted(app, &ctx, 900.0, Vec::new(), window)
+    };
+    let in_list = || {
+        ctx.memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|response| response.rect.left() > 700.0 && response.rect.top() > 60.0)
+    };
+    // Backwards from the composer, past its buttons, is the people list.
+    let composer = egui::Id::unique(("composer", app.id, app.current_conversation));
+    ctx.memory_mut(|memory| memory.request_focus(composer));
+    painted(&mut app, &ctx, 900.0, Vec::new(), window);
+    for _ in 0..5 {
+        press(&mut app, egui::Key::Tab, egui::Modifiers::SHIFT);
+        if in_list() {
+            break;
+        }
+    }
+    assert!(in_list(), "Shift+Tab did not reach the list");
+    let mut shown = Vec::new();
+    for _ in 0..60 {
+        shown = press(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    }
+    assert!(
+        on_screen(&shown, "user060"),
+        "the arrows stopped before user060: {shown:?}"
+    );
+    assert!(in_list(), "the arrows left the list");
+    press(&mut app, egui::Key::Tab, egui::Modifiers::NONE);
+    assert!(
+        ctx.memory(|memory| memory.focused()).is_some() && !in_list(),
+        "Tab did not leave the list"
+    );
+}
