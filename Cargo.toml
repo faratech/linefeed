@@ -2,7 +2,7 @@
 name = "linefeed"
 version = "0.2.6"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 description = "Linefeed IRC Client"
 license = "CC-BY-4.0"
 repository = "https://github.com/faratech/linefeed"
