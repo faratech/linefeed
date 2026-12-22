@@ -435,7 +435,11 @@ impl ArchiveService {
         let worker_client = client.clone();
         let worker = std::thread::spawn(move || {
             let mut deferred = VecDeque::new();
+            let dir = root.as_ref().map(|root| root.join("archive"));
             if let Err(error) = run_archive(root, &rx, &reply_tx, &worker_client, &mut deferred) {
+                if let Some(dir) = &dir {
+                    request_rebuild(dir, &error);
+                }
                 worker_client.available.store(false, Ordering::Release);
                 let mut status = worker_client.status.lock().unwrap();
                 status.error = Some(format!("History archive: {error}"));
@@ -715,7 +719,7 @@ impl ArchiveJournal {
             .ok_or_else(|| "archive journal handle is closed".to_string())?;
         file.flush()
             .and_then(|_| file.sync_data())
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         let mut sources = self.previous.clone();
         sources.push((
             self.name.clone(),
@@ -773,12 +777,12 @@ impl ScrubTargets {
             for survivor in &frontier {
                 let mut stmt = db
                     .prepare("SELECT id FROM redirects WHERE survivor=?1")
-                    .map_err(|e| e.to_string())?;
+                    .map_err(describe)?;
                 let merged = stmt
                     .query_map([survivor], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(describe)?;
                 for id in merged {
-                    let id = id.map_err(|e| e.to_string())?;
+                    let id = id.map_err(describe)?;
                     if self.ids.insert(id.clone()) {
                         next.push(id);
                     }
@@ -799,15 +803,15 @@ impl ScrubTargets {
     ) -> Result<Self, String> {
         let mut targets = Self::default();
         for (conversation, msgid) in redactions {
-            let encoded = serde_json::to_string(conversation).map_err(|e| e.to_string())?;
+            let encoded = serde_json::to_string(conversation).map_err(describe)?;
             let mut stmt = db
                 .prepare("SELECT id FROM records WHERE conversation=?1 AND msgid=?2")
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
             let ids = stmt
                 .query_map(params![encoded, msgid], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
+                .map_err(describe)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
             if !ids.is_empty() {
                 targets.ids.extend(ids);
                 targets
@@ -825,21 +829,21 @@ impl ScrubTargets {
         let mut targets = Self::default();
         let mut stmt = db
             .prepare("SELECT id FROM records WHERE deleted=1")
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         for id in stmt
             .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
         {
-            targets.ids.insert(id.map_err(|e| e.to_string())?);
+            targets.ids.insert(id.map_err(describe)?);
         }
         let mut stmt = db
             .prepare("SELECT conversation,msgid FROM tombstones")
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         let tombstones = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         for (conversation, msgid) in tombstones {
             if let Ok(conversation) = serde_json::from_str::<ConversationKey>(&conversation) {
                 targets.msgids.entry(msgid).or_default().push(conversation);
@@ -1039,7 +1043,7 @@ fn rewrite_journal(
     fn flush_run(run: &mut Option<Run>, out: &mut dyn Write) -> Result<(), String> {
         if let Some(run) = run.take() {
             for line in run.raw {
-                out.write_all(&line).map_err(|e| e.to_string())?;
+                out.write_all(&line).map_err(describe)?;
             }
         }
         Ok(())
@@ -1054,7 +1058,7 @@ fn rewrite_journal(
         let mut line = serde_json::to_vec(&JournalEvent::Upsert {
             record: Box::new(record),
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
         line.push(b'\n');
         Ok(line)
     }
@@ -1228,22 +1232,22 @@ fn scrub_journal_file(path: &Path, targets: &ScrubTargets) -> Result<Option<Sha2
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&temporary).map_err(|e| e.to_string())?;
+        let file = options.open(&temporary).map_err(describe)?;
         let mut out = HashingWriter {
             inner: BufWriter::new(file),
             digest: Sha256::new(),
         };
         rewrite_journal(path, targets, &mut out, false)?;
         let HashingWriter { inner, digest } = out;
-        let file = inner.into_inner().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        let file = inner.into_inner().map_err(describe)?;
+        file.sync_all().map_err(describe)?;
         drop(file);
-        fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+        fs::rename(&temporary, path).map_err(describe)?;
         #[cfg(unix)]
         if let Some(dir) = path.parent() {
             File::open(dir)
                 .and_then(|dir| dir.sync_all())
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
         }
         Ok(digest)
     })();
@@ -1302,7 +1306,7 @@ fn remove_stale_scrub_files(dir: &Path) {
 fn journal_manifest(sources: &[(String, String)]) -> Result<String, String> {
     serde_json::to_vec(sources)
         .map(|bytes| line_digest(&bytes))
-        .map_err(|e| e.to_string())
+        .map_err(describe)
 }
 fn save_journal_manifest(db: &Connection, sources: &[(String, String)]) -> Result<(), String> {
     db.execute(
@@ -1310,7 +1314,7 @@ fn save_journal_manifest(db: &Connection, sources: &[(String, String)]) -> Resul
         [journal_manifest(sources)?],
     )
     .map(|_| ())
-    .map_err(|e| e.to_string())
+    .map_err(describe)
 }
 
 /// Empty the projection before a rebuild. Dropping the search table costs next
@@ -1327,7 +1331,7 @@ fn reset_projection(db: &Connection) -> Result<(), String> {
         INSERT INTO record_search(record_search, rank) VALUES('secure-delete', 1);
         COMMIT;"
     ))
-    .map_err(|e| e.to_string())?;
+    .map_err(describe)?;
     // The write-ahead log may still hold the pages just dropped.
     let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     Ok(())
@@ -1339,11 +1343,11 @@ fn hash_journal(
     path: &Path,
     tick: &mut dyn FnMut() -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut file = File::open(path).map_err(describe)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0; JOURNAL_CHUNK_BYTES];
     loop {
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        let read = file.read(&mut buffer).map_err(describe)?;
         if read == 0 {
             return Ok(Some(hex_digest(&digest)));
         }
@@ -1392,7 +1396,7 @@ fn replay_journal(
         Ok(())
     };
     let mut reader = BufReader::new(DigestReader {
-        file: File::open(path).map_err(|e| e.to_string())?,
+        file: File::open(path).map_err(describe)?,
         digest: Sha256::new(),
     });
     let warn = || {
@@ -1404,7 +1408,7 @@ fn replay_journal(
     // The larger legacy-line bound reads pre-framing journals produced by
     // earlier builds, while all new large records use small checked frames.
     while let Some((bytes, _, oversized)) =
-        bounded_line_limit(&mut reader, MAX_JOURNAL_RECORD).map_err(|e| e.to_string())?
+        bounded_line_limit(&mut reader, MAX_JOURNAL_RECORD).map_err(describe)?
     {
         lines += 1;
         if lines.is_multiple_of(INTAKE_EVERY) && !tick()? {
@@ -1592,10 +1596,51 @@ impl Cached for Connection {
 const BATCH: usize = 1000;
 
 fn begin(db: &Connection) -> Result<(), String> {
-    db.run("BEGIN", []).map(|_| ()).map_err(|e| e.to_string())
+    db.run("BEGIN", []).map(|_| ()).map_err(describe)
 }
 fn commit(db: &Connection) -> Result<(), String> {
-    db.run("COMMIT", []).map(|_| ()).map_err(|e| e.to_string())
+    db.run("COMMIT", []).map(|_| ()).map_err(describe)
+}
+
+/// Marks an error that means the index itself is damaged.
+const CORRUPT_INDEX: &str = "damaged index";
+/// Left beside an index found damaged, to have the next start rebuild it.
+const REBUILD_REQUEST: &str = "index.rebuild";
+/// The row of `journal_manifest` saying the index was closed cleanly.
+const CLOSED_MARKER: i64 = 3;
+
+fn describe(error: impl std::error::Error + 'static) -> String {
+    let code = (&error as &dyn std::any::Any)
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code);
+    if matches!(
+        code,
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    ) {
+        format!("{CORRUPT_INDEX}: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
+/// A matching manifest would keep a damaged index in use for ever (#464).
+fn request_rebuild(dir: &Path, error: &str) {
+    if error.starts_with(CORRUPT_INDEX)
+        && let Err(error) = private_append(&dir.join(REBUILD_REQUEST))
+    {
+        tracing::warn!("Could not ask for the history index to be rebuilt: {error}");
+    }
+}
+
+fn remove_index(dir: &Path) -> Result<(), String> {
+    for name in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn delete_record(db: &Connection, id: &str) -> Result<(), String> {
@@ -1603,13 +1648,13 @@ fn delete_record(db: &Connection, id: &str) -> Result<(), String> {
         "DELETE FROM record_search WHERE rowid IN (SELECT rowid FROM records WHERE id=?1)",
         [id],
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(describe)?;
     db.run("DELETE FROM records WHERE id=?1", [id])
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     db.run("DELETE FROM legacy_sources WHERE id=?1", [id])
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     db.run("DELETE FROM text_copies WHERE id=?1", [id])
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     Ok(())
 }
 
@@ -1617,8 +1662,8 @@ fn load_record(db: &Connection, id: &str) -> Result<Option<ArchiveRecord>, Strin
     let data: Option<String> = db
         .one("SELECT data FROM records WHERE id=?1", [id], |r| r.get(0))
         .optional()
-        .map_err(|e| e.to_string())?;
-    data.map(|data| serde_json::from_str(&data).map_err(|e| e.to_string()))
+        .map_err(describe)?;
+    data.map(|data| serde_json::from_str(&data).map_err(describe))
         .transpose()
 }
 
@@ -1639,13 +1684,12 @@ fn project_noting(
     Ok(())
 }
 fn project_collecting(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, String> {
-    db.run("SAVEPOINT archive_project", [])
-        .map_err(|e| e.to_string())?;
+    db.run("SAVEPOINT archive_project", []).map_err(describe)?;
     match project_inner(db, event) {
         Ok(spans) => db
             .run("RELEASE archive_project", [])
             .map(|_| spans)
-            .map_err(|e| e.to_string()),
+            .map_err(describe),
         Err(error) => {
             let _ = db.execute_batch("ROLLBACK TO archive_project; RELEASE archive_project");
             Err(error)
@@ -1671,7 +1715,7 @@ fn physical_spans(
         .collect();
     let mut stmt = db
         .prepare_cached("SELECT generation,offset,len,digest FROM text_copies WHERE id=?1")
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let copies = stmt
         .query_map([id], |r| {
             Ok((
@@ -1681,9 +1725,9 @@ fn physical_spans(
                 r.get::<_, String>(3)?,
             ))
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     for copy in copies {
-        spans.push(copy.map_err(|e| e.to_string())?);
+        spans.push(copy.map_err(describe)?);
     }
     Ok(spans)
 }
@@ -1694,7 +1738,7 @@ fn note_all_redacted_lines(db: &Connection, client: &ArchiveClient) -> Result<()
             "SELECT c.generation,c.offset,c.len,c.digest FROM text_copies c
              JOIN records r ON r.id=c.id WHERE r.deleted=1",
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let spans = stmt
         .query_map([], |r| {
             Ok((
@@ -1704,9 +1748,9 @@ fn note_all_redacted_lines(db: &Connection, client: &ArchiveClient) -> Result<()
                 r.get::<_, String>(3)?,
             ))
         })
-        .map_err(|e| e.to_string())?
+        .map_err(describe)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     client.note_redacted_lines(spans);
     Ok(())
 }
@@ -1715,8 +1759,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
     match event {
         JournalEvent::Upsert { record } => {
             let mut record = record.as_ref().clone();
-            let conversation =
-                serde_json::to_string(&record.conversation).map_err(|e| e.to_string())?;
+            let conversation = serde_json::to_string(&record.conversation).map_err(describe)?;
             let existing: Option<String> = if let Some(msgid) = &record.msgid {
                 db.one(
                     "SELECT id FROM records WHERE conversation=?1 AND msgid=?2",
@@ -1724,7 +1767,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?
+                .map_err(describe)?
             } else {
                 None
             };
@@ -1741,14 +1784,14 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                     "UPDATE redirects SET survivor=?1 WHERE survivor=?2",
                     params![existing, record.id],
                 )
-                .map_err(|e| e.to_string())?;
-                db.run("INSERT OR IGNORE INTO text_copies SELECT generation,offset,len,digest,?1 FROM text_copies WHERE id=?2",params![existing,record.id]).map_err(|e|e.to_string())?;
+                .map_err(describe)?;
+                db.run("INSERT OR IGNORE INTO text_copies SELECT generation,offset,len,digest,?1 FROM text_copies WHERE id=?2",params![existing,record.id]).map_err(describe)?;
                 delete_record(db, &record.id)?;
                 db.run(
                     "INSERT OR REPLACE INTO redirects VALUES(?1,?2)",
                     params![record.id, existing],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
                 record.id = existing;
             }
             let previous = load_record(db, &record.id)?;
@@ -1758,7 +1801,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                 record.redacted |= previous.redacted;
             }
             if let Some(span) = &record.text_span {
-                let mut stmt = db.prepare_cached("SELECT c.id,r.data FROM text_copies c JOIN records r ON r.id=c.id WHERE c.generation=?1 AND c.offset=?2 AND c.len=?3 AND c.digest=?4").map_err(|e|e.to_string())?;
+                let mut stmt = db.prepare_cached("SELECT c.id,r.data FROM text_copies c JOIN records r ON r.id=c.id WHERE c.generation=?1 AND c.offset=?2 AND c.len=?3 AND c.digest=?4").map_err(describe)?;
                 let copies: Vec<(String, String)> = stmt
                     .query_map(
                         params![
@@ -1769,12 +1812,11 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                         ],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .map_err(|e| e.to_string())?
+                    .map_err(describe)?
                     .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(describe)?;
                 for (id, data) in copies {
-                    let copy: ArchiveRecord =
-                        serde_json::from_str(&data).map_err(|e| e.to_string())?;
+                    let copy: ArchiveRecord = serde_json::from_str(&data).map_err(describe)?;
                     if record.legacy && !copy.legacy {
                         return Ok(Vec::new());
                     }
@@ -1789,7 +1831,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                     params![conversation, msgid],
                     |r| r.get(0),
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(describe)?
             } else {
                 false
             };
@@ -1804,11 +1846,11 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                             "INSERT OR IGNORE INTO reactions VALUES(?1,?2,?3,?4,1)",
                             params![conversation, msgid, actor, group.emoji],
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(describe)?;
                     }
                 }
             }
-            let encoded = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+            let encoded = serde_json::to_string(&record).map_err(describe)?;
             let sender_fold = record.sender.to_lowercase();
             let body_fold = record.body.to_lowercase();
             let rowid: i64 = db.one("INSERT INTO records(id,conversation,network,target,sender_fold,body_fold,occurred,msgid,data,deleted)
@@ -1817,7 +1859,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                 occurred=excluded.occurred,msgid=excluded.msgid,data=excluded.data,deleted=excluded.deleted
                 RETURNING rowid",
                 params![record.id,conversation,record.conversation.network.storage_key(),record.conversation.target,
-                    sender_fold,body_fold,record.occurred_at(),record.msgid,encoded,record.redacted], |r| r.get(0)).map_err(|e|e.to_string())?;
+                    sender_fold,body_fold,record.occurred_at(),record.msgid,encoded,record.redacted], |r| r.get(0)).map_err(describe)?;
             if let Some(span) = &record.text_span {
                 db.run(
                     "INSERT OR IGNORE INTO text_copies VALUES(?1,?2,?3,?4,?5)",
@@ -1829,7 +1871,7 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                         record.id
                     ],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
             }
             // Only a change of text touches the search table: with secure
             // delete, rewriting a row is the expensive part (#460).
@@ -1842,14 +1884,14 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
             if !unchanged {
                 if indexed.is_some() {
                     db.run("DELETE FROM record_search WHERE rowid=?1", [rowid])
-                        .map_err(|e| e.to_string())?;
+                        .map_err(describe)?;
                 }
                 if !record.redacted {
                     db.run(
                         "INSERT INTO record_search(rowid,body_fold,sender_fold) VALUES(?1,?2,?3)",
                         params![rowid, body_fold, sender_fold],
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(describe)?;
                 }
             }
             if record.redacted {
@@ -1860,12 +1902,12 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
             conversation,
             msgid,
         } => {
-            let conversation = serde_json::to_string(conversation).map_err(|e| e.to_string())?;
+            let conversation = serde_json::to_string(conversation).map_err(describe)?;
             db.run(
                 "INSERT OR IGNORE INTO tombstones VALUES(?1,?2)",
                 params![conversation, msgid],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
             let found: Option<(i64, String)> = db
                 .one(
                     "SELECT rowid,data FROM records WHERE conversation=?1 AND msgid=?2",
@@ -1873,22 +1915,18 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
             if let Some((rowid, data)) = found {
-                let mut record: ArchiveRecord =
-                    serde_json::from_str(&data).map_err(|e| e.to_string())?;
+                let mut record: ArchiveRecord = serde_json::from_str(&data).map_err(describe)?;
                 record.redacted = true;
                 record.body.clear();
                 db.run(
                     "UPDATE records SET body_fold='',data=?1,deleted=1 WHERE rowid=?2",
-                    params![
-                        serde_json::to_string(&record).map_err(|e| e.to_string())?,
-                        rowid
-                    ],
+                    params![serde_json::to_string(&record).map_err(describe)?, rowid],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(describe)?;
                 db.run("DELETE FROM record_search WHERE rowid=?1", [rowid])
-                    .map_err(|e| e.to_string())?;
+                    .map_err(describe)?;
                 spans = physical_spans(db, &record.id, record.text_span.as_ref())?;
             }
         }
@@ -1899,12 +1937,12 @@ fn project_inner(db: &Connection, event: &JournalEvent) -> Result<Vec<SpanKey>, 
             emoji,
             present,
         } => {
-            let conversation = serde_json::to_string(conversation).map_err(|e| e.to_string())?;
+            let conversation = serde_json::to_string(conversation).map_err(describe)?;
             db.run(
                 "INSERT OR REPLACE INTO reactions VALUES(?1,?2,?3,?4,?5)",
                 params![conversation, msgid, actor, emoji, present],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         }
     }
     Ok(spans)
@@ -1914,16 +1952,16 @@ fn hydrate_reactions(db: &Connection, record: &mut ArchiveRecord) -> Result<(), 
     let Some(msgid) = &record.msgid else {
         return Ok(());
     };
-    let conversation = serde_json::to_string(&record.conversation).map_err(|e| e.to_string())?;
-    let mut stmt = db.prepare_cached("SELECT actor,emoji FROM reactions WHERE conversation=?1 AND msgid=?2 AND present=1 ORDER BY emoji,actor").map_err(|e|e.to_string())?;
+    let conversation = serde_json::to_string(&record.conversation).map_err(describe)?;
+    let mut stmt = db.prepare_cached("SELECT actor,emoji FROM reactions WHERE conversation=?1 AND msgid=?2 AND present=1 ORDER BY emoji,actor").map_err(describe)?;
     let entries = stmt
         .query_map(params![conversation, msgid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     record.reactions.clear();
     for entry in entries {
-        let (actor, emoji) = entry.map_err(|e| e.to_string())?;
+        let (actor, emoji) = entry.map_err(describe)?;
         if let Some(group) = record.reactions.iter_mut().find(|g| g.emoji == emoji) {
             group.actors.push(actor);
         } else {
@@ -1971,7 +2009,7 @@ impl<'a> QueryProgress<'a> {
                     || generation.is_some_and(|g| counter.load(Ordering::Relaxed) != g)
             }),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
         Ok(Self(db))
     }
 }
@@ -2012,7 +2050,7 @@ fn execute_search(
     } else {
         text
     };
-    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare(&sql).map_err(describe)?;
     let network = query
         .network
         .as_ref()
@@ -2043,21 +2081,18 @@ fn execute_search(
             also(1),
             also(2)
         ])
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let mut found = Vec::new();
     let mut cursors = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+    while let Some(row) = rows.next().map_err(describe)? {
         if cancel.generation.load(Ordering::SeqCst) != generation {
             return Ok((Vec::new(), None));
         }
-        let data: String = row.get(0).map_err(|e| e.to_string())?;
-        let mut record = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        let data: String = row.get(0).map_err(describe)?;
+        let mut record = serde_json::from_str(&data).map_err(describe)?;
         hydrate_reactions(db, &mut record)?;
         found.push(record);
-        cursors.push((
-            row.get(1).map_err(|e| e.to_string())?,
-            row.get(2).map_err(|e| e.to_string())?,
-        ));
+        cursors.push((row.get(1).map_err(describe)?, row.get(2).map_err(describe)?));
     }
     let more = found.len() > 100;
     found.truncate(100);
@@ -2070,14 +2105,14 @@ fn execute_context(
     reference: &MessageRef,
     radius: usize,
 ) -> Result<Vec<ArchiveRecord>, String> {
-    let conversation = serde_json::to_string(&reference.conversation).map_err(|e| e.to_string())?;
+    let conversation = serde_json::to_string(&reference.conversation).map_err(describe)?;
     let id = reference.archive_id.as_deref().unwrap_or("");
     let survivor: Option<String> = db
         .query_row("WITH RECURSIVE chain(id,depth) AS (SELECT ?1,0 UNION ALL SELECT survivor,depth+1 FROM redirects JOIN chain ON redirects.id=chain.id WHERE depth<32) SELECT id FROM chain ORDER BY depth DESC LIMIT 1", [id], |r| {
             r.get(0)
         })
         .optional()
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let center: Option<(i64,Option<i64>)> = db
         .query_row(
             "SELECT rowid,occurred FROM records WHERE conversation=?1 AND (id=?2 OR (?3!='' AND msgid=?3))",
@@ -2089,14 +2124,14 @@ fn execute_context(
             |r| Ok((r.get(0)?,r.get(1)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let Some((center, occurred)) = center else {
         return Ok(Vec::new());
     };
     let mut stmt=db.prepare("SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
        AND (coalesce(occurred,-9223372036854775808),rowid)<=(?5,?2) ORDER BY coalesce(occurred,-9223372036854775808) DESC,rowid DESC LIMIT ?3)
        UNION ALL SELECT rowid,data FROM (SELECT rowid,data FROM records WHERE conversation=?1
-       AND (coalesce(occurred,-9223372036854775808),rowid)>(?5,?2) ORDER BY coalesce(occurred,-9223372036854775808),rowid LIMIT ?4)").map_err(|e|e.to_string())?;
+       AND (coalesce(occurred,-9223372036854775808),rowid)>(?5,?2) ORDER BY coalesce(occurred,-9223372036854775808),rowid LIMIT ?4)").map_err(describe)?;
     let rows = stmt
         .query_map(
             params![
@@ -2108,11 +2143,11 @@ fn execute_context(
             ],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     let mut found = Vec::new();
     for row in rows {
-        let (sequence, data) = row.map_err(|e| e.to_string())?;
-        let mut record = serde_json::from_str::<ArchiveRecord>(&data).map_err(|e| e.to_string())?;
+        let (sequence, data) = row.map_err(describe)?;
+        let mut record = serde_json::from_str::<ArchiveRecord>(&data).map_err(describe)?;
         hydrate_reactions(db, &mut record)?;
         found.push((sequence, record));
     }
@@ -2132,6 +2167,12 @@ fn process_task(
     client: &ArchiveClient,
 ) -> Result<(), String> {
     drain_redactions(db, journal, client)?;
+    let dir = journal.as_ref().map(|journal| journal.dir.clone());
+    let damaged = |error: &str| {
+        if let Some(dir) = &dir {
+            request_rebuild(dir, error);
+        }
+    };
     match task {
         Task::ApplyRedactions => {}
         #[cfg(test)]
@@ -2150,15 +2191,18 @@ fn process_task(
                     reference,
                     records,
                 },
-                Err(message) => ArchiveReply::RestoredError { token, message },
+                Err(message) => {
+                    damaged(&message);
+                    ArchiveReply::RestoredError { token, message }
+                }
             };
             let _ = reply.send(response);
         }
         Task::Event(event) => apply_event(event, db, journal, client)?,
         Task::Flush(response) => {
-            client.status.lock().unwrap().records =
-                db.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
-                    .map_err(|e| e.to_string())? as usize;
+            client.status.lock().unwrap().records = db
+                .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
+                .map_err(describe)? as usize;
             let ok = journal.as_mut().is_none_or(|file| file.sync(db).is_ok());
             let _ = response.send(ok);
         }
@@ -2173,6 +2217,7 @@ fn process_task(
                         });
                     }
                     Err(message) if client.generation.load(Ordering::SeqCst) == generation => {
+                        damaged(&message);
                         let _ = reply.send(ArchiveReply::Error {
                             generation,
                             message,
@@ -2196,6 +2241,7 @@ fn process_task(
                     Err(message)
                         if client.context_generation.load(Ordering::SeqCst) == generation =>
                     {
+                        damaged(&message);
                         let _ = reply.send(ArchiveReply::ContextError {
                             generation,
                             message,
@@ -2299,7 +2345,7 @@ fn scrub_journals(
                 [SCRUBBED_MARKER],
             )
             .map(|_| false)
-            .map_err(|e| e.to_string())
+            .map_err(describe)
         }
         Err(ScrubError::Fatal(error)) => Err(error),
     }
@@ -2321,7 +2367,7 @@ fn scrub_known_redactions(
             [SCRUBBED_MARKER],
             |r| r.get(0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     if done {
         return Ok(());
     }
@@ -2333,7 +2379,7 @@ fn scrub_known_redactions(
             "INSERT OR REPLACE INTO journal_manifest VALUES(?1,'scrubbed')",
             [SCRUBBED_MARKER],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     }
     Ok(())
 }
@@ -2347,14 +2393,13 @@ fn withhold_redacted_body(db: &Connection, event: &mut JournalEvent) -> Result<(
         return Ok(());
     }
     let tombstoned: bool = if let Some(msgid) = &record.msgid {
-        let conversation =
-            serde_json::to_string(&record.conversation).map_err(|e| e.to_string())?;
+        let conversation = serde_json::to_string(&record.conversation).map_err(describe)?;
         db.one(
             "SELECT EXISTS(SELECT 1 FROM tombstones WHERE conversation=?1 AND msgid=?2)",
             params![conversation, msgid],
             |r| r.get(0),
         )
-        .map_err(|e| e.to_string())?
+        .map_err(describe)?
     } else {
         false
     };
@@ -2403,21 +2448,32 @@ fn bounded_line_limit(
 
 fn open_projection(root: Option<&Path>) -> Result<Connection, String> {
     let Some(root) = root else {
-        let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        initialize(&db).map_err(|e| e.to_string())?;
+        let db = Connection::open_in_memory().map_err(describe)?;
+        initialize(&db).map_err(describe)?;
         return Ok(db);
     };
     let dir = root.join("archive");
-    private_dir(&dir).map_err(|e| e.to_string())?;
+    private_dir(&dir).map_err(describe)?;
     let path = dir.join("index.sqlite3");
+    let request = dir.join(REBUILD_REQUEST);
+    if request.exists() {
+        remove_index(&dir)?;
+        fs::remove_file(request).map_err(|e| e.to_string())?;
+    }
     for retry in 0..2 {
         // Create privately before SQLite opens the database (and its private WAL).
-        let file = private_append(&path).map_err(|e| e.to_string())?;
+        let file = private_append(&path).map_err(describe)?;
         #[cfg(unix)]
-        super::logging::tighten_private_file(&path, &file).map_err(|e| e.to_string())?;
+        super::logging::tighten_private_file(&path, &file).map_err(describe)?;
         drop(file);
-        let db = Connection::open(&path).map_err(|e| e.to_string())?;
+        let db = Connection::open(&path).map_err(describe)?;
         let result = initialize(&db).and_then(|_| {
+            // The check reads every page, so it is kept for an index that was
+            // not closed cleanly. Taking the marker also means this session
+            // counts as unclean until it closes (#464).
+            if db.execute("DELETE FROM journal_manifest WHERE id=?1", [CLOSED_MARKER])? == 1 {
+                return Ok(());
+            }
             db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .and_then(|value| {
                     if value == "ok" {
@@ -2443,19 +2499,9 @@ fn open_projection(root: Option<&Path>) -> Result<Connection, String> {
                     ) =>
             {
                 drop(db);
-                for candidate in [
-                    path.clone(),
-                    dir.join("index.sqlite3-wal"),
-                    dir.join("index.sqlite3-shm"),
-                ] {
-                    match fs::remove_file(candidate) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
+                remove_index(&dir)?;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(describe(error)),
         }
     }
     unreachable!()
@@ -2515,7 +2561,7 @@ impl Intake<'_> {
             }
         }
         if durable && let Some(file) = &self.journal.file {
-            file.sync_data().map_err(|e| e.to_string())?;
+            file.sync_data().map_err(describe)?;
         }
         Ok(!quitting)
     }
@@ -2586,7 +2632,7 @@ impl Intake<'_> {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         // The manifest is saved only once everything in these files has been
         // projected, so a match means there is nothing to replay (#457). A
         // journal that changed, appeared or disappeared rebuilds from scratch:
@@ -2660,13 +2706,13 @@ fn create_journal(root: &Path, dir: &Path) -> Result<ArchiveJournal, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(dir.join(&name)).map_err(|e| e.to_string())?;
+    let file = options.open(dir.join(&name)).map_err(describe)?;
     // A successful flush barrier must also survive loss of the new journal's directory entry.
     #[cfg(unix)]
     for dir in [dir, root] {
         File::open(dir)
             .and_then(|file| file.sync_all())
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
     }
     #[cfg(not(unix))]
     let _ = root;
@@ -2681,7 +2727,7 @@ fn create_journal(root: &Path, dir: &Path) -> Result<ArchiveJournal, String> {
 
 fn journal_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut journals: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
+        .map_err(describe)?
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
@@ -2719,7 +2765,7 @@ fn run_archive(
         return serve(db, None, rx, replies, client, deferred);
     };
     let dir = root.join("archive");
-    private_dir(&dir).map_err(|e| e.to_string())?;
+    private_dir(&dir).map_err(describe)?;
     remove_stale_scrub_files(&dir);
     let journals = journal_paths(&dir)?;
     let mut intake = Intake {
@@ -2739,7 +2785,7 @@ fn run_archive(
         let path = intake.journal.dir.join(&intake.journal.name);
         if let Some(file) = intake.journal.file.take() {
             if intake.appended {
-                file.sync_data().map_err(|e| e.to_string())?;
+                file.sync_data().map_err(describe)?;
             } else {
                 drop(file);
                 let _ = fs::remove_file(path);
@@ -2788,7 +2834,7 @@ fn serve(
         status.indexing = false;
         status.records = db
             .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| e.to_string())? as usize;
+            .map_err(describe)? as usize;
     }
     loop {
         drain_redactions(&db, &mut journal, client)?;
@@ -2832,6 +2878,11 @@ fn serve(
     drain_redactions(&db, &mut journal, client)?;
     if let Some(file) = journal.as_mut() {
         file.sync(&db)?;
+        db.execute(
+            "INSERT OR REPLACE INTO journal_manifest VALUES(?1,'closed')",
+            [CLOSED_MARKER],
+        )
+        .map_err(describe)?;
     }
     Ok(())
 }
@@ -2840,17 +2891,17 @@ fn purge_legacy_source(db: &Connection, source: &str) -> Result<(), String> {
     let ids: Vec<String> = {
         let mut stmt = db
             .prepare("SELECT id FROM legacy_sources WHERE path=?1")
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         stmt.query_map([source], |r| r.get(0))
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
             .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
     };
     for id in ids {
         delete_record(db, &id)?;
     }
     db.execute("DELETE FROM sources WHERE path=?1", [source])
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
     Ok(())
 }
 
@@ -2896,8 +2947,8 @@ fn import_legacy(
             Ok(file) => file,
             Err(_) => continue,
         };
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        let generation = file_generation(&file).map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(describe)?;
+        let generation = file_generation(&file).map_err(describe)?;
         let fingerprint = format!(
             "{generation}:{}:{:?}",
             metadata.len(),
@@ -2910,7 +2961,7 @@ fn import_legacy(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(describe)?;
         if prior.as_deref() == Some(&fingerprint) {
             continue;
         }
@@ -2927,9 +2978,7 @@ fn import_legacy(
         };
         let mut reader = BufReader::new(file);
         let mut offset = 0u64;
-        while let Some((bytes, len, oversized)) =
-            bounded_line(&mut reader).map_err(|e| e.to_string())?
-        {
+        while let Some((bytes, len, oversized)) = bounded_line(&mut reader).map_err(describe)? {
             if client.stop.load(Ordering::SeqCst) {
                 return commit(db);
             }
@@ -2965,7 +3014,7 @@ fn import_legacy(
                         },
                     )?;
                     // A structured copy may suppress this exact physical line.
-                    db.execute("INSERT OR REPLACE INTO legacy_sources SELECT id,?1 FROM records WHERE id=?2",params![source,id]).map_err(|e|e.to_string())?;
+                    db.execute("INSERT OR REPLACE INTO legacy_sources SELECT id,?1 FROM records WHERE id=?2",params![source,id]).map_err(describe)?;
                 }
             }
             offset = offset.saturating_add(len);
@@ -2990,17 +3039,15 @@ fn import_legacy(
             "INSERT OR REPLACE INTO sources VALUES(?1,?2)",
             params![source, fingerprint],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(describe)?;
         commit(db)?;
     }
     let prior: Vec<String> = {
-        let mut stmt = db
-            .prepare("SELECT path FROM sources")
-            .map_err(|e| e.to_string())?;
+        let mut stmt = db.prepare("SELECT path FROM sources").map_err(describe)?;
         stmt.query_map([], |r| r.get(0))
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
             .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?
+            .map_err(describe)?
     };
     begin(db)?;
     for source in prior {
@@ -4040,6 +4087,10 @@ mod tests {
             .unwrap()
             .write_all(&extra)
             .unwrap();
+        Connection::open(root.0.join("archive").join("index.sqlite3"))
+            .unwrap()
+            .execute("DELETE FROM journal_manifest WHERE id=?1", [CLOSED_MARKER])
+            .unwrap();
         let service = ArchiveService::open(&root.0);
         eprintln!("launch after an unclean exit: {:?}", indexed(&service));
         assert_eq!(service.client.status().records, ROWS + 1);
@@ -4210,7 +4261,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(secure, 1, "the recreated search table must keep secure delete");
+        assert_eq!(
+            secure, 1,
+            "the recreated search table must keep secure delete"
+        );
         let found = page(
             &service,
             SearchQuery {
@@ -4270,7 +4324,11 @@ mod tests {
         for chunk in 0..5 {
             for index in 0..1000 {
                 let id = format!("q{chunk}-{index}");
-                assert!(service.client.upsert(record("#a", &format!("queued {id}"), &id)));
+                assert!(
+                    service
+                        .client
+                        .upsert(record("#a", &format!("queued {id}"), &id))
+                );
             }
             wait_for_journal(&root, &format!("queued q{chunk}-999\""));
         }
@@ -4355,7 +4413,73 @@ mod tests {
             &mut VecDeque::new(),
         )
         .unwrap();
-        assert_eq!(flushed.try_recv(), Ok(true), "no line count reached the queue");
+        assert_eq!(
+            flushed.try_recv(),
+            Ok(true),
+            "no line count reached the queue"
+        );
+    }
+
+    /// Overwrite the root page of the records table, which nothing at startup
+    /// reads, leaving the schema and the manifest intact.
+    fn damage_records(root: &Scratch) {
+        let path = root.0.join("archive").join("index.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+        let page = number("PRAGMA page_size");
+        let records = number("SELECT rootpage FROM sqlite_schema WHERE name='records'");
+        drop(db);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[(records - 1) * page..records * page].fill(0xa5);
+        fs::write(&path, bytes).unwrap();
+    }
+    fn archive_of(rows: usize) -> Scratch {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        for index in 0..rows {
+            assert!(service.client.upsert(record(
+                "#a",
+                &format!("row {index}"),
+                &index.to_string()
+            )));
+        }
+        close(service);
+        root
+    }
+    fn search_reply(service: &ArchiveService) -> ArchiveReply {
+        service.client.search(SearchQuery::default());
+        receive(service)
+    }
+
+    #[test]
+    fn corruption_met_after_a_clean_shutdown_rebuilds_at_the_next_launch() {
+        let root = archive_of(500);
+        damage_records(&root);
+        // No integrity pass after a clean shutdown (#464): the damage is only
+        // met by the query that reads it, which asks for a rebuild.
+        let service = ArchiveService::open(&root.0);
+        assert!(matches!(search_reply(&service), ArchiveReply::Error { .. }));
+        drop(service);
+        let service = ArchiveService::open(&root.0);
+        synced(&service);
+        assert_eq!(service.client.status().records, 500);
+        assert!(
+            matches!(search_reply(&service), ArchiveReply::Search { records, .. } if records.len() == 100)
+        );
+    }
+
+    #[test]
+    fn an_unclean_shutdown_checks_the_index_before_using_it() {
+        let root = archive_of(500);
+        let db = Connection::open(root.0.join("archive").join("index.sqlite3")).unwrap();
+        db.execute("DELETE FROM journal_manifest WHERE id=3", [])
+            .unwrap();
+        drop(db);
+        damage_records(&root);
+        let service = ArchiveService::open(&root.0);
+        assert!(
+            matches!(search_reply(&service), ArchiveReply::Search { records, .. } if records.len() == 100)
+        );
     }
 
     #[test]
