@@ -788,17 +788,38 @@ fn segment_colors(span: &RenderSegment, style: &SegmentStyle) -> (Color32, Optio
     (color, background)
 }
 
+/// How wide `text` is when nothing makes it wrap.
+pub(crate) fn one_line_width(ui: &egui::Ui, text: RichText) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x
+}
+
 /// Render pre-parsed segments (see `layout_irc_text`) as one wrapping run,
-/// after an optional `prefix` such as an action's "* nick".
+/// after an optional `prefix` such as an action's "* nick". The run's unwrapped
+/// width is added to `width` when a caller asks for it.
 pub(crate) fn render_segments(
     ui: &mut egui::Ui,
     segments: &[RenderSegment],
     style: &SegmentStyle,
     prefix: Option<RichText>,
+    mut width: Option<&mut f32>,
 ) {
+    let mut note = |ui: &egui::Ui, text: &RichText| {
+        if let Some(width) = width.as_deref_mut() {
+            *width += one_line_width(ui, text.clone());
+        }
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if let Some(prefix) = prefix {
+            note(ui, &prefix);
             ui.label(prefix);
         }
         for span in segments {
@@ -806,10 +827,9 @@ pub(crate) fn render_segments(
 
             if span.is_url {
                 let url = link_target(&span.text);
-                ui.hyperlink_to(
-                    RichText::new(&span.text).color(style.link).underline(),
-                    &url,
-                );
+                let text = RichText::new(&span.text).color(style.link).underline();
+                note(ui, &text);
+                ui.hyperlink_to(text, &url);
                 continue;
             }
             let mut rich_text = RichText::new(&span.text).color(color);
@@ -834,6 +854,7 @@ pub(crate) fn render_segments(
             if let Some(bg) = bg_color {
                 rich_text = rich_text.background_color(bg);
             }
+            note(ui, &rich_text);
             ui.label(rich_text);
         }
     });

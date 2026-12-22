@@ -45,7 +45,9 @@ pub use app::App;
 pub(crate) use app::MAIN_WINDOW_TITLE;
 pub(crate) use conversations::ConversationId;
 use conversations::ConversationStore;
-use formatting::{SegmentStyle, render_segments, with_mentions};
+use formatting::{
+    SegmentStyle, one_line_width, render_segments, strip_irc_formatting, with_mentions,
+};
 use helpers::{
     ctcp_action_text, epoch_time_formatted, format_ctcp_time, format_timestamp,
     local_utc_offset_secs, mask_matches, parse_ctcp, truncate_chars,
@@ -4339,22 +4341,31 @@ fn continues_previous(previous: Option<&ChatMessage>, msg: &ChatMessage) -> bool
     })
 }
 
-/// Hash of every input that shapes a scrollback row's height: the content
-/// width, the font sizes and family used by message rows, and the row
-/// arrangement. A change in any of them invalidates all cached row heights.
-fn row_layout_key(ui: &egui::Ui, content_width: f32, layout: RowLayout) -> u64 {
-    let body = ui.style().text_styles[&egui::TextStyle::Body]
-        .size
-        .to_bits();
-    let mono = ui.style().text_styles[&egui::TextStyle::Monospace]
-        .size
-        .to_bits();
+/// Room a row must have to spare before its height is trusted at another
+/// width: covers the pixel rounding between measuring its pieces one by one
+/// and laying them out together.
+const FIT_MARGIN: f32 = 4.0;
+
+/// Hash of every input but the content width that shapes a scrollback row's
+/// height: the font sizes and family used by message rows, the pixel density
+/// text is rounded to, and the row arrangement. A change in any of them
+/// invalidates all cached row heights. The width is judged per row, see
+/// `RowHeightEntry`.
+fn row_layout_key(ui: &egui::Ui, layout: RowLayout) -> u64 {
+    let size = |style| ui.style().text_styles[&style].size.to_bits() as u64;
+    let body = size(egui::TextStyle::Body);
+    let mono = size(egui::TextStyle::Monospace);
+    let small = size(egui::TextStyle::Small);
+    let padding = ui.spacing().button_padding.x.to_bits() as u64;
+    let density = ui.ctx().pixels_per_point().to_bits() as u64;
     let arrangement = (layout.time_width.to_bits() as u64) << 2
         | (layout.stacked as u64) << 1
         | (theme::metrics(ui.ctx()).message_font == theme::MessageFont::Monospace) as u64;
-    (content_width.to_bits() as u64)
-        ^ (body as u64).rotate_left(32)
-        ^ (mono as u64).rotate_left(17)
+    body.rotate_left(32)
+        ^ mono.rotate_left(17)
+        ^ small.rotate_left(47)
+        ^ padding.rotate_left(7)
+        ^ density.wrapping_mul(0xff51_afd7_ed55_8ccd)
         ^ arrangement.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
 }
 
@@ -4387,11 +4398,20 @@ fn row_height(
     // The marker adds a line above the row, and a stacked row is a line
     // taller when it shows its nick.
     let place = (row.marker as u64) | ((row.layout.stacked && row.show_nick) as u64) << 1;
-    let layout_key = layout_key
+    let mut layout_key = layout_key
         ^ msg.presentation_revision.wrapping_mul(0x9e3779b97f4a7c15)
         ^ place.wrapping_mul(0x1656_67b1_9e37_79f9);
+    // A mention row sets our nick apart in bold, so a nick change can rewrap it.
+    if msg.is_highlight {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(row.my_nick, &mut hasher);
+        layout_key ^= std::hash::Hasher::finish(&hasher);
+    }
     let cached = msg.row_height.get();
-    if cached.key == layout_key && cached.height > 0.0 {
+    if cached.key == layout_key
+        && cached.height > 0.0
+        && (cached.width == content_width || content_width >= cached.fit_width)
+    {
         return cached.height;
     }
     stats.measured += 1;
@@ -4402,11 +4422,20 @@ fn row_height(
     let scratch_rect = egui::Rect::from_min_size(scratch_origin, egui::vec2(content_width, 0.0));
     let mut scratch = ui.new_child(egui::UiBuilder::new().max_rect(scratch_rect));
     scratch.disable();
-    draw_chat_row(&mut scratch, msg, row);
+    // How much width the tightest part of the row has left over.
+    let mut slack = f32::INFINITY;
+    draw_chat_row_measuring(&mut scratch, msg, row, Some(&mut slack));
     let h = scratch.min_rect().height();
+    let fit_width = if slack >= FIT_MARGIN {
+        content_width - slack + FIT_MARGIN
+    } else {
+        f32::INFINITY
+    };
     msg.row_height.set(RowHeightEntry {
         key: layout_key,
         height: h,
+        width: content_width,
+        fit_width,
     });
     h
 }
@@ -4463,7 +4492,11 @@ fn draw_new_messages_marker(ui: &mut egui::Ui, palette: &theme::Palette) {
 /// How wide a time column must be for this message's timestamp format,
 /// whatever its digits.
 pub(crate) fn time_width_of(ui: &egui::Ui, sample: &ChatMessage) -> f32 {
-    let time = row_time(sample);
+    time_text_width(ui, row_time(sample))
+}
+
+/// The width of a time column that fits `time` with any digits.
+fn time_text_width(ui: &egui::Ui, time: &str) -> f32 {
     if time.is_empty() {
         return 0.0;
     }
@@ -4491,6 +4524,17 @@ fn draw_chat_row(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     row: &RowContext,
+) -> Option<message_ui::MessageAction> {
+    draw_chat_row_measuring(ui, msg, row, None)
+}
+
+/// `draw_chat_row`, also noting in `slack` how much narrower the row could be
+/// before anything in it wraps.
+fn draw_chat_row_measuring(
+    ui: &mut egui::Ui,
+    msg: &ChatMessage,
+    row: &RowContext,
+    mut slack: Option<&mut f32>,
 ) -> Option<message_ui::MessageAction> {
     let palette = theme::palette(ui.ctx());
     let metrics = theme::metrics(ui.ctx());
@@ -4589,6 +4633,7 @@ fn draw_chat_row(
                     &palette,
                     &metrics,
                     &mut action,
+                    slack.as_deref_mut(),
                 );
             });
         });
@@ -4619,26 +4664,35 @@ fn draw_row_text(
     palette: &theme::Palette,
     metrics: &theme::Metrics,
     action: &mut Option<message_ui::MessageAction>,
+    mut slack: Option<&mut f32>,
 ) {
+    // What each part would need on one line, against what it has.
+    let slack_wanted = slack.is_some();
+    let column = ui.available_width();
+    let mut fit = |need: f32| {
+        if let Some(slack) = slack.as_deref_mut() {
+            *slack = slack.min(column - need);
+        }
+    };
     let monospace = metrics.message_font == theme::MessageFont::Monospace;
     if monospace {
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         ui.style_mut().override_font_id = Some(font);
     }
-    if let Some(reply_to) = &msg.reply_to
-        && ui
-            .link(
-                RichText::new(format!(
-                    "↪ {}",
-                    msg.reply_preview
-                        .as_deref()
-                        .unwrap_or("Message unavailable · view context")
-                ))
-                .small(),
-            )
-            .clicked()
-    {
-        *action = Some(message_ui::MessageAction::Reveal(reply_to.clone()));
+    if let Some(reply_to) = &msg.reply_to {
+        let quote = RichText::new(format!(
+            "↪ {}",
+            msg.reply_preview
+                .as_deref()
+                .unwrap_or("Message unavailable · view context")
+        ))
+        .small();
+        if slack_wanted {
+            fit(one_line_width(ui, quote.clone()));
+        }
+        if ui.link(quote).clicked() {
+            *action = Some(message_ui::MessageAction::Reveal(reply_to.clone()));
+        }
     }
     let style = |color| SegmentStyle {
         color,
@@ -4650,10 +4704,17 @@ fn draw_row_text(
         link: palette.accent,
         bold: (!monospace).then(fonts::semibold),
     };
+    let mut text_width = slack_wanted.then_some(0.0);
     if msg.is_system {
         ui.scope(|ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
-            render_segments(ui, msg.render_segments(), &style(palette.muted), None);
+            render_segments(
+                ui,
+                msg.render_segments(),
+                &style(palette.muted),
+                None,
+                text_width.as_mut(),
+            );
         });
     } else if msg.is_action {
         let italic: Vec<_> = msg
@@ -4674,24 +4735,39 @@ fn draw_row_text(
                     .italics()
                     .color(nick_color),
             ),
+            text_width.as_mut(),
         );
     } else if msg.is_highlight {
         let marked = with_mentions(msg.render_segments(), row.my_nick, palette.mention);
-        render_segments(ui, &marked, &style(palette.text), None);
+        render_segments(ui, &marked, &style(palette.text), None, text_width.as_mut());
     } else {
-        render_segments(ui, msg.render_segments(), &style(palette.text), None);
+        render_segments(
+            ui,
+            msg.render_segments(),
+            &style(palette.text),
+            None,
+            text_width.as_mut(),
+        );
+    }
+    if let Some(width) = text_width {
+        fit(width);
     }
     match &msg.delivery {
         message_ui::MessageDelivery::Queued { .. } => {
-            ui.label(RichText::new("Queued").small().color(palette.muted));
+            let state = RichText::new("Queued").small().color(palette.muted);
+            if slack_wanted {
+                fit(one_line_width(ui, state.clone()));
+            }
+            ui.label(state);
         }
         message_ui::MessageDelivery::Uncertain => {
-            ui.label(
-                RichText::new("Delivery uncertain")
-                    .small()
-                    .color(palette.mention),
-            )
-            .on_hover_text(
+            let state = RichText::new("Delivery uncertain")
+                .small()
+                .color(palette.mention);
+            if slack_wanted {
+                fit(one_line_width(ui, state.clone()));
+            }
+            ui.label(state).on_hover_text(
                 "The connection ended before this send was confirmed. It will not be sent again automatically.",
             );
         }
@@ -4700,16 +4776,22 @@ fn draw_row_text(
     if !msg.reactions.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let mut width = 0.0;
             for group in &msg.reactions {
                 let own = group
                     .actors
                     .iter()
                     .any(|actor| actor.eq_ignore_ascii_case(row.my_nick));
+                let chip = RichText::new(format!("{} {}", group.emoji, group.actors.len())).small();
+                if slack_wanted {
+                    // The button's padding, its outline and the gap after it.
+                    width += one_line_width(ui, chip.clone())
+                        + 2.0 * ui.spacing().button_padding.x
+                        + ui.spacing().item_spacing.x
+                        + 2.0;
+                }
                 if ui
-                    .selectable_label(
-                        own,
-                        RichText::new(format!("{} {}", group.emoji, group.actors.len())).small(),
-                    )
+                    .selectable_label(own, chip)
                     .on_hover_text(group.actors.join(", "))
                     .clicked()
                 {
@@ -4719,6 +4801,7 @@ fn draw_row_text(
                     ));
                 }
             }
+            fit(width);
         });
     }
 }
@@ -9181,6 +9264,21 @@ impl Session {
         self.tab_completion = None;
     }
 
+    /// Where `reference`'s row is now. Channel and query history is indexed;
+    /// the status buffer is short enough to search.
+    fn row_position(
+        msgs: &VecDeque<ChatMessage>,
+        history: Option<&scrollback::Scrollback>,
+        reference: &identity::MessageRef,
+    ) -> Option<usize> {
+        match history {
+            Some(history) => history.position(reference),
+            None => msgs
+                .iter()
+                .position(|msg| message_ref_names(reference, msg)),
+        }
+    }
+
     /// Keep the "Unread messages" marker above messages that were unread
     /// when this window came to show them, and retire it afterwards. It marks
     /// the first unread message when there is no marker yet, and it goes once
@@ -9188,7 +9286,12 @@ impl Session {
     /// newer message arrived while the newest ones are on screen). Messages
     /// read as they arrive therefore never get one, and a new absence marks
     /// its own messages rather than keeping the old position.
-    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, first_unread: Option<usize>) {
+    fn settle_read_boundary(
+        &self,
+        msgs: &VecDeque<ChatMessage>,
+        history: Option<&scrollback::Scrollback>,
+        first_unread: Option<usize>,
+    ) {
         let Some(newest) = msgs.back() else {
             return;
         };
@@ -9198,6 +9301,19 @@ impl Session {
                 .anchor
                 .as_ref()
                 .is_none_or(|anchor| anchor.at_bottom);
+            // A redacted or trimmed row takes the marker's place with it;
+            // find it again from the unread rows (#447). Not while history
+            // is still on its way, when the row may yet appear.
+            if !timeline.hydrating
+                && !timeline.restore_pending
+                && timeline
+                    .entry_read_boundary
+                    .as_ref()
+                    .is_some_and(|read| Self::row_position(msgs, history, read).is_none())
+            {
+                timeline.entry_read_boundary = None;
+                timeline.caught_up_tail = None;
+            }
             if timeline.entry_read_boundary.is_some() {
                 let caught_up = timeline
                     .last_read
@@ -9234,7 +9350,14 @@ impl Session {
         if self.timestamp_format == "off" {
             return 0.0;
         }
-        msgs.back().map_or(0.0, |sample| time_width_of(ui, sample))
+        let newest = msgs.back().map_or("", row_time);
+        let timeline = self.timeline.borrow();
+        let widest = if timeline.widest_time.len() > newest.len() {
+            &timeline.widest_time
+        } else {
+            newest
+        };
+        time_text_width(ui, widest)
     }
 
     /// Draw the active view's message scrollback, virtualized: only the rows
@@ -9249,11 +9372,13 @@ impl Session {
     /// the scrollbar range, and stick-to-bottom exact.
     pub fn draw_scrollback(&self, ui: &mut egui::Ui, available_height: f32) -> ScrollbackStats {
         let messages = if let Some(channel_name) = self.current_target_name() {
-            self.conversations.get(channel_name).map(|c| &*c.messages)
+            self.conversations
+                .get(channel_name)
+                .map(|c| (&*c.messages, Some(&c.messages)))
         } else {
-            Some(&self.server_messages)
+            Some((&self.server_messages, None))
         };
-        let Some(msgs) = messages else {
+        let Some((msgs, history)) = messages else {
             return ScrollbackStats {
                 drawn: 0,
                 measured: 0,
@@ -9264,7 +9389,7 @@ impl Session {
             .current_target_name()
             .and_then(|target| self.conversations.get(target))
             .and_then(Channel::first_unread_index);
-        self.settle_read_boundary(msgs, first_unread);
+        self.settle_read_boundary(msgs, history, first_unread);
         let unread_from_start =
             first_unread == Some(0) && self.timeline.borrow().entry_read_boundary.is_none();
         let my_nick = self.my_nick.clone();
@@ -9313,6 +9438,11 @@ impl Session {
         let mut reveal_offset = None;
         let mut first_fraction = 0.0;
         let pending_offset = self.timeline.borrow_mut().pending_offset.take();
+        let held = std::mem::take(&mut self.timeline.borrow_mut().held);
+        let mut now_held = Vec::new();
+        // How far the rows on screen moved within the content since last time.
+        let mut shift = None;
+        let mut widest_time = "";
         let mut scroll_area = ScrollArea::vertical();
         if let Some(offset) = pending_offset {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
@@ -9333,7 +9463,7 @@ impl Session {
                     stacked: content_width < STACK_BELOW_WIDTH,
                     time_width: self.time_column_width(ui, msgs),
                 };
-                let layout_key = row_layout_key(ui, content_width, layout);
+                let layout_key = row_layout_key(ui, layout);
                 // The row "New messages" is drawn above: the one after the
                 // last read row, when a row follows it.
                 let marker_index = if unread_from_start {
@@ -9343,10 +9473,7 @@ impl Session {
                         .borrow()
                         .entry_read_boundary
                         .as_ref()
-                        .and_then(|reference| {
-                            msgs.iter()
-                                .position(|msg| message_ref_names(reference, msg))
-                        })
+                        .and_then(|reference| Self::row_position(msgs, history, reference))
                         .map(|read| read + 1)
                         .filter(|first_unread| *first_unread < msgs.len())
                 };
@@ -9408,6 +9535,20 @@ impl Session {
                         );
                     }
                     let bottom = y + height;
+                    if row_time(msg).len() > widest_time.len() {
+                        widest_time = row_time(msg);
+                    }
+                    if shift.is_none()
+                        && let Some((_, top, tall)) =
+                            held.iter().find(|(key, ..)| *key == msg.message_key)
+                    {
+                        let part = ((viewport.min.y - top) / tall.max(1.0)).clamp(0.0, 1.0);
+                        shift = Some((y + part * height) - (top + part * tall));
+                    }
+                    // A few, in case the first one is trimmed or redacted.
+                    if bottom >= viewport.min.y && now_held.len() < 3 {
+                        now_held.push((msg.message_key.clone(), y, height));
+                    }
                     if first_idx == msgs.len() && bottom >= viewport.min.y {
                         first_idx = i;
                         first_y = y;
@@ -9493,54 +9634,70 @@ impl Session {
                         }
                         let response = row.response;
                         if !msg.is_system {
-                            response.context_menu(|ui| {
-                                if ui.button("Copy message").clicked() {
-                                    ui.ctx().copy_text(msg.content.clone());
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
+                            // The words are widgets of their own, selectable,
+                            // so the row hears a right click only on its blank
+                            // parts: ask where the pointer is instead (#439).
+                            let asked = response.container_contains_pointer()
+                                && rows_ui.input(|input| input.pointer.secondary_clicked());
+                            let open = if asked {
+                                Some(egui::SetOpenCommand::Bool(true))
+                            } else if response.clicked() {
+                                Some(egui::SetOpenCommand::Bool(false))
+                            } else {
+                                None
+                            };
+                            egui::Popup::context_menu(&response)
+                                .open_memory(open)
+                                .show(|ui| {
+                                    if ui.button("Copy message").clicked() {
+                                        ui.ctx().copy_text(strip_irc_formatting(&msg.content));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            msg.msgid.is_some()
+                                                && self.enabled_caps.contains("message-tags"),
+                                            egui::Button::new("Reply"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.timeline.borrow_mut().actions.push(
+                                            message_ui::MessageAction::Reply(
+                                                msg.message_key.clone(),
+                                            ),
+                                        );
+                                        ui.close();
+                                    }
+                                    if let Some(id) = &msg.reply_to
+                                        && ui.button("Show replied message").clicked()
+                                    {
+                                        self.timeline
+                                            .borrow_mut()
+                                            .actions
+                                            .push(message_ui::MessageAction::Reveal(id.clone()));
+                                        ui.close();
+                                    }
+                                    ui.add_enabled_ui(
                                         msg.msgid.is_some()
                                             && self.enabled_caps.contains("message-tags"),
-                                        egui::Button::new("Reply"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.timeline.borrow_mut().actions.push(
-                                        message_ui::MessageAction::Reply(msg.message_key.clone()),
-                                    );
-                                    ui.close();
-                                }
-                                if let Some(id) = &msg.reply_to
-                                    && ui.button("Show replied message").clicked()
-                                {
-                                    self.timeline
-                                        .borrow_mut()
-                                        .actions
-                                        .push(message_ui::MessageAction::Reveal(id.clone()));
-                                    ui.close();
-                                }
-                                ui.add_enabled_ui(
-                                    msg.msgid.is_some()
-                                        && self.enabled_caps.contains("message-tags"),
-                                    |ui| {
-                                        ui.horizontal(|ui| {
-                                            for emoji in ["👍", "❤️", "😂", "🎉", "👀", "👎"]
-                                            {
-                                                if ui.button(emoji).clicked() {
-                                                    self.timeline.borrow_mut().actions.push(
-                                                        message_ui::MessageAction::React(
-                                                            msg.message_key.clone(),
-                                                            emoji.into(),
-                                                        ),
-                                                    );
-                                                    ui.close();
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for emoji in ["👍", "❤️", "😂", "🎉", "👀", "👎"]
+                                                {
+                                                    if ui.button(emoji).clicked() {
+                                                        self.timeline.borrow_mut().actions.push(
+                                                            message_ui::MessageAction::React(
+                                                                msg.message_key.clone(),
+                                                                emoji.into(),
+                                                            ),
+                                                        );
+                                                        ui.close();
+                                                    }
                                                 }
-                                            }
-                                        });
-                                    },
-                                );
-                            });
+                                            });
+                                        },
+                                    );
+                                });
                         }
                         drawn += 1;
                     }
@@ -9550,12 +9707,21 @@ impl Session {
         let at_bottom = output.state.clamped_offset().y + output.inner_rect.height()
             >= output.content_size.y - 2.0;
         let target = self.current_target_name();
+        // Stay with the text being read. Adding the rows' movement to wherever
+        // this frame's scrolling ended leaves the wheel, dragging and paging
+        // untouched. At the bottom, egui follows the newest row itself.
+        let correction = shift
+            .filter(|shift: &f32| !stick && reveal_offset.is_none() && shift.abs() > 0.5)
+            .map(|shift| (output.state.clamped_offset().y + shift).max(0.0));
         {
             let mut timeline = self.timeline.borrow_mut();
+            timeline.held = now_held;
             timeline.scroll_offset = output.state.clamped_offset().y;
             timeline.viewport_height = output.inner_rect.height();
             timeline.max_offset = (output.content_size.y - timeline.viewport_height).max(0.0);
-            if let Some(target) = target {
+            if correction.is_some() {
+                // This pass is about to be redone: what it shows was not read.
+            } else if let Some(target) = target {
                 if !restore || !timeline.restore_pending || scroll_interaction {
                     timeline.anchor = Some(identity::ScrollAnchor {
                         message: first_visible
@@ -9589,6 +9755,18 @@ impl Session {
             {
                 timeline.restore_pending = false;
             }
+        }
+        if self.timeline.borrow().widest_time != widest_time {
+            let changes_column = self.timestamp_format != "off";
+            self.timeline.borrow_mut().widest_time = widest_time.to_owned();
+            // The column was sized before the rows were looked at (#453).
+            if changes_column {
+                ui.ctx().request_discard("the time column changed width");
+            }
+        }
+        if let Some(offset) = correction {
+            self.timeline.borrow_mut().pending_offset = Some(offset);
+            ui.ctx().request_discard("keep the reading position");
         }
         if let Some(offset) = reveal_offset {
             let mut timeline = self.timeline.borrow_mut();
@@ -9864,6 +10042,8 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod drawing_tests;
 #[cfg(test)]
 mod identity_tests;
 
@@ -10459,7 +10639,7 @@ pub(crate) mod tests {
         let key = |layout: RowLayout| {
             let mut key = 0;
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                key = row_layout_key(ui, 600.0, layout);
+                key = row_layout_key(ui, layout);
             })
             .textures_delta
             .clear();
@@ -10539,7 +10719,7 @@ pub(crate) mod tests {
                     show_nick: true,
                     marker: false,
                 };
-                let key = row_layout_key(ui, width, layout);
+                let key = row_layout_key(ui, layout);
                 let mut stats = ScrollbackStats {
                     drawn: 0,
                     measured: 0,

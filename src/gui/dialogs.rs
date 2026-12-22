@@ -1310,6 +1310,7 @@ impl Session {
                     // Topic section
                     ui.label(RichText::new("Topic").strong());
                     if let Some(topic) = &ch.topic {
+                        let topic = super::formatting::strip_irc_formatting(topic);
                         ui.add(egui::Label::new(topic).wrap());
                         if let Some(setter) = &ch.topic_set_by {
                             let time_str = ch

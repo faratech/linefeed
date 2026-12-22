@@ -72,6 +72,13 @@ pub(crate) struct TimelineView {
     pub restored_hold: bool,
     pub reveal: Option<String>,
     pub pending_offset: Option<f32>,
+    /// The first rows on screen as last laid out, with their top and height
+    /// in the scrolled content: what keeps the reading position when rows
+    /// above it appear, go or change height (#436).
+    pub held: Vec<(String, f32, f32)>,
+    /// The longest timestamp among the rows last laid out. History keeps the
+    /// format it was stamped in, so the newest row need not be the widest.
+    pub widest_time: String,
     pub scroll_offset: f32,
     pub viewport_height: f32,
     pub max_offset: f32,
@@ -103,7 +110,11 @@ struct OutgoingTyping {
     paused: bool,
     done: bool,
 }
-type PendingReactions = HashMap<(String, String), Vec<(String, String, bool)>>;
+/// Reactions that arrived before their message, by (conversation, message
+/// ID), each numbered so the oldest can be dropped when the map is full.
+type PendingReactions = HashMap<(String, String), (u64, Vec<(String, String, bool)>)>;
+/// Messages that may have reactions waiting for them.
+const PENDING_REACTION_MESSAGES: usize = 256;
 /// How many recent reaction states are remembered to avoid re-journaling.
 const REACTION_JOURNAL_CACHE: usize = 1024;
 /// Per (conversation, actor) journaling budget: a burst, refilled per minute.
@@ -221,6 +232,7 @@ pub(crate) struct MessageUiState {
     typing: HashMap<(ConversationId, String), (String, Instant, bool)>,
     outgoing: HashMap<ConversationId, OutgoingTyping>,
     pending_reactions: PendingReactions,
+    pending_reaction_sequence: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatKind {
@@ -869,12 +881,27 @@ impl Session {
             message.reactions.retain(|g| !g.actors.is_empty());
             message.presentation_revision = message.presentation_revision.wrapping_add(1);
         }
-        if !found && self.message_ui.pending_reactions.len() < 256 {
-            let pending = self
-                .message_ui
+        if !found {
+            let key = (self.network_support.canonicalize(target), id.into());
+            let state = &mut self.message_ui;
+            // Messages that never come must not keep later reactions out
+            // (#448).
+            if state.pending_reactions.len() >= PENDING_REACTION_MESSAGES
+                && !state.pending_reactions.contains_key(&key)
+                && let Some(oldest) = state
+                    .pending_reactions
+                    .iter()
+                    .min_by_key(|(_, (sequence, _))| *sequence)
+                    .map(|(key, _)| key.clone())
+            {
+                state.pending_reactions.remove(&oldest);
+            }
+            state.pending_reaction_sequence += 1;
+            let sequence = state.pending_reaction_sequence;
+            let (_, pending) = state
                 .pending_reactions
-                .entry((self.network_support.canonicalize(target), id.into()))
-                .or_default();
+                .entry(key)
+                .or_insert_with(|| (sequence, Vec::new()));
             if pending.len() < 128 {
                 pending.push((actor.into(), emoji.into(), present));
             }
@@ -899,7 +926,11 @@ impl Session {
         }
     }
     pub(crate) fn apply_pending_reactions(&mut self, target: &str, id: &str) {
-        if let Some(events) = self
+        // Every row of a history page asks; almost always nothing waits.
+        if self.message_ui.pending_reactions.is_empty() {
+            return;
+        }
+        if let Some((_, events)) = self
             .message_ui
             .pending_reactions
             .remove(&(self.network_support.canonicalize(target), id.into()))

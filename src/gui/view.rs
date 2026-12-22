@@ -255,23 +255,16 @@ impl Session {
             (people_label(channel.users().len()), hover)
         });
         let mut toggle_people = false;
+        let mut people_button = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 controls(ui);
                 if let Some((label, hover)) = &people {
+                    let button = super::widgets::window_button(ui, label).on_hover_text(hover);
                     if popup {
-                        ui.menu_button(RichText::new(label).small(), |ui| {
-                            ui.set_width(200.0);
-                            ui.set_max_height((ui.ctx().content_rect().height() * 0.55).max(80.0));
-                            self.draw_user_list(ui, &name);
-                        })
-                        .response
-                        .on_hover_text(hover);
-                    } else if super::widgets::window_button(ui, label)
-                        .on_hover_text(hover)
-                        .clicked()
-                    {
+                        people_button = Some(button);
+                    } else if button.clicked() {
                         toggle_people = true;
                     }
                 }
@@ -300,7 +293,56 @@ impl Session {
         if toggle_people {
             self.people_hidden = Some(self.people_visible(narrow));
         }
+        if let Some(button) = people_button {
+            self.draw_people_overlay(ui, &button, &name);
+        }
         ui.separator();
+    }
+
+    /// The people list of a window too narrow to set it beside the messages.
+    /// Not a popup: egui keeps one popup open at a time, so a list in one
+    /// would close as soon as one of its rows opened a menu (#434).
+    fn draw_people_overlay(&mut self, ui: &mut egui::Ui, button: &egui::Response, name: &str) {
+        let id = ui.scope_id().with(("people_overlay", self.id, name));
+        let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+        if button.clicked() {
+            open = !open;
+        }
+        if open {
+            let ctx = ui.ctx().clone();
+            // Asked before the list is drawn: a click or Escape that an open
+            // row menu uses must not close the list as well.
+            let menu_open = egui::Popup::is_any_open(&ctx);
+            let viewing = self.current_conversation;
+            let height = (ctx.content_rect().height() * 0.55).max(80.0);
+            let area = egui::Area::new(id.with("area"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(button.rect.right_bottom())
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(200.0);
+                        ui.set_height(height);
+                        self.draw_user_list(ui, name);
+                    });
+                });
+            let outside = !menu_open
+                && !button.clicked()
+                && ctx.input(|input| {
+                    input.pointer.any_click()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|at| !area.response.rect.contains(at))
+                });
+            let escape = !menu_open && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            // Opening a query from the list has done what it was open for.
+            open = !outside && !escape && self.current_conversation == viewing;
+            if !open {
+                ctx.request_repaint();
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(id, open));
     }
 
     fn draw_user_list(&mut self, ui: &mut egui::Ui, channel_name: &str) {
@@ -492,7 +534,7 @@ impl Session {
         state.store(ctx, id);
     }
 
-    fn draw_input_row(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_input_row(&mut self, ui: &mut egui::Ui) {
         let input_before = self.input_text.clone();
         let mut send = false;
         let mut insert = None;
@@ -510,18 +552,25 @@ impl Session {
                         .map(|at| &channel.messages[at])
                 })
                 .map(|message| {
-                    format!(
-                        "{}: {}",
-                        message.sender,
-                        super::truncate_chars(&message.content, 100)
-                    )
+                    let text = super::formatting::strip_irc_formatting(&message.content)
+                        .replace('\n', " ");
+                    format!("{}: {}", message.sender, super::truncate_chars(&text, 100))
                 })
                 .unwrap_or_else(|| "Message unavailable locally".into());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Replying to {preview}")).small());
-                if ui.small_button("Cancel reply").clicked() {
-                    self.composer.reply_to = None;
-                }
+            // One line: the button takes its room first and the quote is cut
+            // to what is left.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Cancel reply").clicked() {
+                        self.composer.reply_to = None;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        super::widgets::truncated(
+                            ui,
+                            RichText::new(format!("Replying to {preview}")).small(),
+                        );
+                    });
+                });
             });
         }
         let palette = super::theme::palette(ui.ctx());
