@@ -590,15 +590,21 @@ impl Session {
             );
             return;
         }
+        // With nothing queued ahead, the first step runs as part of the
+        // user's own command.
+        let direct = self.macro_jobs.is_empty();
         self.macro_jobs.push_back(MacroJob {
             generation: self.connection.generation(),
             conversation: self.current_conversation,
             target: self.current_target_name().map(str::to_owned),
             steps: plan.steps.into(),
         });
-        self.run_macro_jobs(Instant::now());
+        self.run_macro_step(Instant::now(), direct);
     }
     pub(crate) fn run_macro_jobs(&mut self, now: Instant) {
+        self.run_macro_step(now, false);
+    }
+    fn run_macro_step(&mut self, now: Instant, direct: bool) {
         if now < self.next_macro_at {
             return;
         }
@@ -623,7 +629,9 @@ impl Session {
         self.current_conversation = job.conversation;
         self.automation_send_failed = false;
         self.process_builtin_command(&step);
-        if before.is_none_or(|id| self.target_name(id).is_some()) {
+        // A step the user just triggered may move to another conversation
+        // (/query); a delayed one must not take the selection (#454).
+        if !direct && before.is_none_or(|id| self.target_name(id).is_some()) {
             self.current_conversation = before;
         }
         self.next_macro_at = now + MACRO_INTERVAL;
@@ -1320,6 +1328,39 @@ mod tests {
         session.input_text = "//ns identify hunter2".into();
         session.process_input();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_typed_multi_step_alias_keeps_the_query_it_opens() {
+        let (mut session, _rx) = session(config(vec![
+            alias("hi", &["/query $1", "/msg $1 hello"]),
+            alias("later", &["/echo one", "/query $1"]),
+        ]));
+        let room = session.ensure_target("#room");
+        session.current_conversation = Some(room);
+        session.process_command("/hi bob");
+        assert_eq!(session.current_target_name(), Some("bob"));
+
+        let drain = |session: &mut Session| {
+            for round in 1..6 {
+                session.run_macro_jobs(Instant::now() + MACRO_INTERVAL * 2 * round);
+            }
+        };
+        drain(&mut session);
+
+        // A step that runs later must not take the selection.
+        session.current_conversation = Some(room);
+        session.next_macro_at = Instant::now();
+        session.process_command("/later carol");
+        drain(&mut session);
+        assert!(session.id_for_target("carol").is_some());
+        assert_eq!(session.current_conversation, Some(room));
+
+        // Nor may a first step held back by the throttle.
+        session.next_macro_at = Instant::now() + MACRO_INTERVAL;
+        session.process_command("/hi dave");
+        drain(&mut session);
+        assert_eq!(session.current_conversation, Some(room));
     }
 
     #[test]
