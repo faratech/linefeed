@@ -2026,6 +2026,10 @@ impl App {
                     // stop it, or the closed window would reconnect.
                     self.sessions[index].request_manual_disconnect(None);
                     self.closing_sessions.insert(key.conn);
+                } else if self.windows.get(&key).is_some_and(|w| w.detached) {
+                    // The only session stays, so closing its own OS window
+                    // puts it back in the main one (#446).
+                    self.toggle_detached(&key);
                 }
             }
         }
@@ -7017,6 +7021,18 @@ mod tests {
         mention_then_overflow(&mut app);
         frames(&mut app, &ctx, true, Vec::new());
         assert!(!app.activity.items[0].read);
+    }
+
+    #[test]
+    fn closing_the_only_detached_status_window_reattaches_it() {
+        let mut app = test_app();
+        app.sync_windows();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        app.toggle_detached(&status);
+        assert!(app.windows.get(&status).unwrap().detached);
+
+        app.request_close(status);
+        assert!(!app.windows.get(&status).unwrap().detached);
     }
 
     #[test]
