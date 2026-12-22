@@ -484,3 +484,89 @@ fn a_longer_timestamp_than_the_newest_rows_does_not_reach_the_nick() {
         nick.left()
     );
 }
+
+#[test]
+fn formatting_codes_stay_out_of_the_reply_banner_the_clipboard_and_channel_info() {
+    let raw = "\x02bold\x02 \x0304red\x03 words\nsecond line";
+    let mut app = session();
+    let mut row = said("alice", raw);
+    row.msgid = Some("m1".into());
+    open(&mut app, vec![row]);
+    channel(&mut app).topic = Some("\x02bold\x02 \x0304topic\x03".into());
+    let ctx = egui::Context::default();
+
+    let reference = {
+        let row = &app.conversations["#chan"].messages[0];
+        app.live_message_reference("#chan", row)
+    };
+    app.composer.reply_to = Some(reference);
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), |app, ui| {
+        app.draw_input_row(ui)
+    });
+    let banner = &shown
+        .iter()
+        .find(|(text, _)| text.starts_with("Replying to"))
+        .expect("the banner is shown")
+        .0;
+    assert_eq!(banner, "Replying to alice: bold red words second line");
+
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+    let words = rect_of(&shown, "words").center();
+    let shown = click(
+        &mut app,
+        &ctx,
+        900.0,
+        words,
+        egui::PointerButton::Secondary,
+        scrollback,
+    );
+    let copy = rect_of(&shown, "Copy message").center();
+    painted(
+        &mut app,
+        &ctx,
+        900.0,
+        vec![
+            egui::Event::PointerMoved(copy),
+            button(copy, egui::PointerButton::Primary, true),
+        ],
+        scrollback,
+    );
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events: vec![button(copy, egui::PointerButton::Primary, false)],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| scrollback(&mut app, ui));
+        },
+    );
+    let copied: Vec<_> = output
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["bold red words\nsecond line"]);
+    let mut output = output;
+    output.textures_delta.clear();
+
+    app.show_channel_info = true;
+    app.channel_info_target = app.id_for_target("#chan");
+    let ctx = egui::Context::default();
+    let info = |app: &mut Session, ui: &mut egui::Ui| app.show_channel_info_window(ui.ctx());
+    for _ in 0..3 {
+        painted(&mut app, &ctx, 900.0, Vec::new(), info);
+    }
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), info);
+    assert!(
+        shown.iter().any(|(text, _)| text == "bold topic"),
+        "topic as shown: {shown:?}"
+    );
+}

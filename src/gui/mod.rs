@@ -42,7 +42,9 @@ pub use app::App;
 pub(crate) use app::MAIN_WINDOW_TITLE;
 pub(crate) use conversations::ConversationId;
 use conversations::ConversationStore;
-use formatting::{SegmentStyle, one_line_width, render_segments, with_mentions};
+use formatting::{
+    SegmentStyle, one_line_width, render_segments, strip_irc_formatting, with_mentions,
+};
 use helpers::{
     ctcp_action_text, epoch_time_formatted, format_ctcp_time, format_timestamp,
     local_utc_offset_secs, mask_matches, parse_ctcp, truncate_chars,
@@ -9477,7 +9479,7 @@ impl Session {
                         if !msg.is_system {
                             response.context_menu(|ui| {
                                 if ui.button("Copy message").clicked() {
-                                    ui.ctx().copy_text(msg.content.clone());
+                                    ui.ctx().copy_text(strip_irc_formatting(&msg.content));
                                     ui.close();
                                 }
                                 if ui

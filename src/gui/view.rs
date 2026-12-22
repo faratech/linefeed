@@ -492,7 +492,7 @@ impl Session {
         state.store(ctx, id);
     }
 
-    fn draw_input_row(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_input_row(&mut self, ui: &mut egui::Ui) {
         let input_before = self.input_text.clone();
         let mut send = false;
         let mut insert = None;
@@ -510,18 +510,25 @@ impl Session {
                         .map(|at| &channel.messages[at])
                 })
                 .map(|message| {
-                    format!(
-                        "{}: {}",
-                        message.sender,
-                        super::truncate_chars(&message.content, 100)
-                    )
+                    let text = super::formatting::strip_irc_formatting(&message.content)
+                        .replace('\n', " ");
+                    format!("{}: {}", message.sender, super::truncate_chars(&text, 100))
                 })
                 .unwrap_or_else(|| "Message unavailable locally".into());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Replying to {preview}")).small());
-                if ui.small_button("Cancel reply").clicked() {
-                    self.composer.reply_to = None;
-                }
+            // One line: the button takes its room first and the quote is cut
+            // to what is left.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Cancel reply").clicked() {
+                        self.composer.reply_to = None;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        super::widgets::truncated(
+                            ui,
+                            RichText::new(format!("Replying to {preview}")).small(),
+                        );
+                    });
+                });
             });
         }
         let palette = super::theme::palette(ui.ctx());
