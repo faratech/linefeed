@@ -35,7 +35,8 @@ impl SearchUi {
         self.open || self.context.is_some()
     }
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.pending || self.context_pending || self.changed.is_some()
+        // `indexing` as last seen: one more tick notices that it finished.
+        self.pending || self.context_pending || self.changed.is_some() || self.indexing
     }
 }
 

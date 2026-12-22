@@ -586,10 +586,20 @@ impl App {
     /// heartbeat: those workers can finish without producing a native event.
     pub fn wants_polling(&self) -> bool {
         self.sessions.iter().any(|s| {
-            s.is_connected() || s.is_connecting() || s.awaiting_reconnect() || s.has_worker()
-        }) || !self.workspace_restores.is_empty()
-            || (self.settings.resume_workspace && self.workspace.is_enabled())
+            s.is_connected()
+                || s.is_connecting()
+                || s.awaiting_reconnect()
+                || s.has_worker()
+                // Queued for the next tick, or spaced out over several.
+                || !s.events.is_empty()
+                || !s.macro_jobs.is_empty()
+        }) || !self.closing_sessions.is_empty()
+            || !self.workspace_restores.is_empty()
+            || (self.settings.resume_workspace && self.workspace.needs_frame())
+            || (self.persist_layout && (self.windows.dirty || self.layout_dirty_since.is_some()))
+            || self.deferred_notification.is_some()
             || self.search.has_pending_work()
+            || self.archive.client.status().indexing
             || self.uploads.has_pending_work()
     }
 
@@ -720,6 +730,10 @@ impl App {
         self.follow_system_theme(&ctx);
         self.observe_root_input(&ctx);
         self.tick(&ctx, true);
+        // Drawing acts on input after the tick has captured the workspace.
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.workspace.mark_changed();
+        }
         self.handle_shortcuts(&ctx);
         // Minimized-size restore frames must not change the toolbar's
         // measured layout or rescale the saved floating-window geometry.
@@ -3447,6 +3461,9 @@ impl App {
                             i.pointer.any_pressed(),
                         )
                     });
+                if ui.ctx().input(|i| !i.events.is_empty()) {
+                    self.workspace.mark_changed();
+                }
                 // Embedded viewports share root input, which was already
                 // handled by App::ui. Native viewports have separate input.
                 let window_shortcuts = if class == egui::ViewportClass::EmbeddedWindow {
@@ -4492,21 +4509,56 @@ mod tests {
         app
     }
 
+    /// Frames without input, as the repaint timer drives them, until nothing
+    /// asks for another.
+    fn idle(app: &mut App, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.wants_polling() {
+            assert!(Instant::now() < deadline, "the app never became idle");
+            std::thread::sleep(Duration::from_millis(100));
+            frame(app, ctx);
+        }
+    }
+
     #[test]
     fn offline_workspace_saving_keeps_the_event_loop_polling() {
         let mut app = test_app();
         assert!(!app.wants_polling());
-        let path = std::env::temp_dir()
-            .join(format!(
-                "linefeed-offline-poll-{}",
-                super::super::new_profile_id()
-            ))
-            .join("workspace.json");
-        app.workspace = super::super::workspace::WorkspaceStore::open(path);
+        let path = std::env::temp_dir().join(format!(
+            "linefeed-offline-poll-{}",
+            super::super::new_profile_id()
+        ));
+        app.workspace = super::super::workspace::WorkspaceStore::open(path.clone());
         app.settings.resume_workspace = true;
-        assert!(app.wants_polling());
+        app.sessions[0].server_host = "irc.example".into();
+        app.sessions[0].active_session = app.sessions[0].session_from_form().ok();
+        app.sessions[0].show_connect_dialog = false;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx);
+        // Everything is saved: resuming alone is no reason to wake (#467).
+        idle(&mut app, &ctx);
+
+        // Typed just after a checkpoint, so not captured by its own frame.
+        app.sessions[0].add_server_message(ChatMessage::system("x"));
+        app.workspace.checkpoint_due();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        app.windows.get_mut(&status).unwrap().view.input_text = "unsaved draft".into();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerGone],
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.wants_polling(), "an unsaved change needs a frame");
+        idle(&mut app, &ctx);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("unsaved draft"), "{saved}");
+
         app.settings.resume_workspace = false;
         assert!(!app.wants_polling());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

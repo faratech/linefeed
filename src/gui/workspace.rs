@@ -2,6 +2,7 @@
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -122,6 +123,13 @@ pub(crate) struct WorkspaceStore {
     errors: Arc<Mutex<Option<String>>>,
     last_checkpoint: Option<Instant>,
     stopped: bool,
+    /// A frame passed inside the throttle window, so the last capture may be
+    /// older than what is on screen.
+    unsaved: bool,
+    /// Saves handed to the writer and not yet finished.
+    writing: Arc<AtomicUsize>,
+    /// The last save failed and is due for another try.
+    failed: Arc<AtomicBool>,
 }
 
 impl WorkspaceStore {
@@ -147,6 +155,8 @@ impl WorkspaceStore {
         }
         let (sender, receiver) = mpsc::sync_channel::<WriteRequest>(1);
         let errors = store.errors.clone();
+        let writing = store.writing.clone();
+        let failed = store.failed.clone();
         std::thread::spawn(move || {
             let mut previous: Option<Vec<u8>> = None;
             // A failure is retried at every checkpoint but reported once; a
@@ -170,6 +180,7 @@ impl WorkspaceStore {
                         Ok(())
                     })
                     .map_err(|error| error.to_string());
+                failed.store(result.is_err(), Ordering::Release);
                 match &result {
                     Ok(()) if wrote => reported = None,
                     Ok(()) => {}
@@ -179,6 +190,9 @@ impl WorkspaceStore {
                     }
                     Err(_) => {}
                 }
+                // After the error is stored, so the frame that sees the
+                // writer idle also sees what it reported.
+                writing.fetch_sub(1, Ordering::Release);
                 if let Some(acknowledge) = acknowledge {
                     let _ = acknowledge.send(result);
                 }
@@ -206,21 +220,43 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn checkpoint_due(&mut self) -> bool {
-        if self.sender.is_none()
-            || self.stopped
-            || self
-                .last_checkpoint
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        if !self.is_enabled() {
+            return false;
+        }
+        if self
+            .last_checkpoint
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
+            self.unsaved = true;
             return false;
         }
         self.last_checkpoint = Some(Instant::now());
+        self.unsaved = false;
         true
     }
 
-    pub(crate) fn save(&self, snapshot: WorkspaceSnapshot) {
+    /// Something changed after this frame's capture.
+    pub(crate) fn mark_changed(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// Whether another frame is needed to save what changed, or to report
+    /// how a save went. The writer cannot wake the UI itself (#467).
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.is_enabled()
+            && (self.unsaved
+                || self.writing.load(Ordering::Acquire) > 0
+                || self.failed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn save(&mut self, snapshot: WorkspaceSnapshot) {
         if let Some(sender) = &self.sender {
-            let _ = sender.try_send(WriteRequest::Save(snapshot, None));
+            self.writing.fetch_add(1, Ordering::AcqRel);
+            if sender.try_send(WriteRequest::Save(snapshot, None)).is_err() {
+                // The writer is still busy; capture again next time.
+                self.writing.fetch_sub(1, Ordering::AcqRel);
+                self.unsaved = true;
+            }
         }
     }
 
@@ -232,6 +268,7 @@ impl WorkspaceStore {
         let (reply, receiver) = mpsc::channel();
         let mut request = WriteRequest::Save(snapshot, Some(reply));
         let deadline = Instant::now() + Duration::from_secs(3);
+        self.writing.fetch_add(1, Ordering::AcqRel);
         loop {
             match sender.try_send(request) {
                 Ok(()) => {
