@@ -383,3 +383,51 @@ fn switching_endpoint_forgets_the_old_bouncers_networks() {
     app.activate_session(config);
     assert!(app.bouncer_networks.is_empty());
 }
+
+#[test]
+fn user_details_reach_every_tab_under_each_casemapping() {
+    for (mapping, same, different) in [
+        ("ascii", "NICK[1]", "nick{1}"),
+        ("rfc1459", "NICK{1}", "nick1"),
+        ("strict-rfc1459", "NICK{1}", "nick1"),
+    ] {
+        let (mut app, _rx) = session();
+        feed(
+            &mut app,
+            &format!(":srv 005 me CASEMAPPING={mapping} :are supported"),
+        );
+        let ids = [tab(&mut app, "#one"), tab(&mut app, "#two")];
+        for id in ids {
+            let channel = app.conversation_channel_mut(id).unwrap();
+            channel.add_user("Nick[1]", UserMode::Normal);
+        }
+        for (nick, account) in [(same, "found"), (different, "wrong")] {
+            feed(&mut app, &format!(":{nick}!u@h ACCOUNT {account}"));
+        }
+        for id in ids {
+            let users = app.conversation_channel(id).unwrap().users();
+            assert_eq!(users[0].account.as_deref(), Some("found"), "{mapping}");
+        }
+    }
+}
+
+/// Run with `cargo test --release --locked timed_names_identities -- --ignored --nocapture`.
+#[test]
+#[ignore = "local benchmark, wall time depends on build and machine"]
+fn timed_names_identities() {
+    let (mut app, _rx) = session();
+    for n in 0..100 {
+        tab(&mut app, &format!("#tab{n}"));
+    }
+    let mut samples: Vec<_> = (0..5)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for n in 0..20_000 {
+                app.update_user_away_status(&format!("Nick{n}"), None);
+            }
+            start.elapsed()
+        })
+        .collect();
+    samples.sort();
+    eprintln!("20000 identities into 100 tabs: {:?}", samples[2]);
+}

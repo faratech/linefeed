@@ -8100,8 +8100,10 @@ impl Session {
             identity.online = value;
         }
         let identity = identity.clone();
+        let mapping = self.network_support.case_mapping;
+        let folded = mapping.canonicalize(&identity.nick);
         for channel in self.conversations.values_mut() {
-            channel.apply_user_identity(&identity);
+            channel.apply_folded_identity(&identity, mapping, &folded);
         }
     }
 

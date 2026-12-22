@@ -2084,7 +2084,20 @@ impl Channel {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_user_identity(&mut self, identity: &KnownUser) {
+        let key = self.case_mapping.canonicalize(&identity.nick);
+        self.apply_folded_identity(identity, self.case_mapping, &key);
+    }
+
+    /// `key` is the nick already folded under `mapping`, so that telling
+    /// every conversation about one user folds it once, not once each (#469).
+    pub(crate) fn apply_folded_identity(
+        &mut self,
+        identity: &KnownUser,
+        mapping: CaseMapping,
+        key: &str,
+    ) {
         fn copy_identity(user: &mut ChannelUser, identity: &KnownUser) {
             user.username = identity.username.clone();
             user.hostname = identity.hostname.clone();
@@ -2096,13 +2109,19 @@ impl Channel {
 
         // One key serves both lookups; this runs once per channel for every
         // NAMES/WHO/WHOX entry, so it must not scan the user list.
-        let key = self.case_mapping.canonicalize(&identity.nick);
-        if let Some(pos) = self.user_index.get(&key).copied() {
+        let folded;
+        let key = if self.case_mapping == mapping {
+            key
+        } else {
+            folded = self.case_mapping.canonicalize(&identity.nick);
+            &folded
+        };
+        if let Some(pos) = self.user_index.get(key).copied() {
             copy_identity(&mut self.users[pos], identity);
             self.users_changed();
         }
         if let Some(snapshot) = self.names_snapshot.as_mut()
-            && let Some(slot) = self.names_index.get(&key).copied()
+            && let Some(slot) = self.names_index.get(key).copied()
         {
             copy_identity(&mut snapshot[slot], identity);
         }
