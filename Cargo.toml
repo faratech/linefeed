@@ -84,6 +84,20 @@ lto = "thin"        # Fast LTO (was: true/fat)
 codegen-units = 16  # Parallel compile (was: 1)
 strip = true
 
+# Text layout and painting run every frame, so they are built for speed even
+# though the rest is built for size (#472). The dist profile inherits these.
+[profile.release.package.ecolor]
+opt-level = 3
+
+[profile.release.package.egui]
+opt-level = 3
+
+[profile.release.package.emath]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
 # Final distribution builds (slow but smallest)
 [profile.dist]
 inherits = "release"
