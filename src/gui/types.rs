@@ -1101,6 +1101,16 @@ impl ChannelUser {
 /// How many departed users' identities a channel remembers.
 const MAX_DEPARTED_IDENTITIES: usize = 64;
 
+/// `Channel::first_unread_index` and `unread_mentions`, with what they were
+/// worked out from.
+#[derive(Clone, Copy, Debug)]
+struct UnreadSummary {
+    unread: usize,
+    revision: u64,
+    first: Option<usize>,
+    mentions: usize,
+}
+
 /// An IRC channel with users and messages
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -1115,6 +1125,9 @@ pub struct Channel {
     users: Vec<ChannelUser>,
     pub(crate) messages: super::scrollback::Scrollback,
     pub unread: usize,
+    /// The last answer to "where do the unread rows start", which the
+    /// sidebar asks of every conversation on every frame (#466).
+    unread_cache: Cell<Option<UnreadSummary>>,
     pub key: Option<String>, // Channel key for auto-rejoin
     pub bans: Vec<BanEntry>,
     pub ban_list_complete: bool,
@@ -1236,30 +1249,45 @@ impl Channel {
     /// the newest row drifted (#406). `Some(0)` when the counted rows were
     /// trimmed away with old scrollback.
     pub(crate) fn first_unread_index(&self) -> Option<usize> {
-        let mut remaining = self.unread;
-        if remaining == 0 {
-            return None;
-        }
-        for (index, message) in self.messages.iter().enumerate().rev() {
-            if message.counts_unread {
-                remaining -= 1;
-                if remaining == 0 {
-                    return Some(index);
-                }
-            }
-        }
-        Some(0)
+        self.unread_summary().first
     }
 
     /// How many of the unread messages mention the user.
     pub(crate) fn unread_mentions(&self) -> usize {
-        self.first_unread_index().map_or(0, |first| {
-            self.messages
-                .iter()
-                .skip(first)
-                .filter(|message| message.counts_unread && message.is_highlight)
-                .count()
-        })
+        self.unread_summary().mentions
+    }
+
+    /// Both answers from one pass, reused until the count or the rows change.
+    fn unread_summary(&self) -> UnreadSummary {
+        let revision = self.messages.revision();
+        if let Some(cached) = self.unread_cache.get()
+            && cached.unread == self.unread
+            && cached.revision == revision
+        {
+            return cached;
+        }
+        let mut summary = UnreadSummary {
+            unread: self.unread,
+            revision,
+            first: None,
+            mentions: 0,
+        };
+        if self.unread > 0 {
+            summary.first = Some(0);
+            let mut remaining = self.unread;
+            for (index, message) in self.messages.iter().enumerate().rev() {
+                if message.counts_unread {
+                    summary.mentions += usize::from(message.is_highlight);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        summary.first = Some(index);
+                        break;
+                    }
+                }
+            }
+        }
+        self.unread_cache.set(Some(summary));
+        summary
     }
 
     /// How many rows after `position` counted as unread.
@@ -1282,6 +1310,7 @@ impl Channel {
             users: Vec::new(),
             messages: Default::default(),
             unread: 0,
+            unread_cache: Cell::new(None),
             key: None,
             bans: Vec::new(),
             ban_list_complete: false,
@@ -2261,6 +2290,94 @@ mod tests {
             people(&channel),
             ["[Operators 1]", "bob", "[Members 1]", "carol"]
         );
+    }
+
+    /// What the cached pair should be, counted from scratch.
+    fn counted(channel: &Channel) -> (Option<usize>, usize) {
+        let mut remaining = channel.unread;
+        let mut first = (remaining > 0).then_some(0);
+        let mut mentions = 0;
+        for (index, row) in channel.messages.iter().enumerate().rev() {
+            if remaining > 0 && row.counts_unread {
+                mentions += usize::from(row.is_highlight);
+                remaining -= 1;
+                if remaining == 0 {
+                    first = Some(index);
+                }
+            }
+        }
+        (first, mentions)
+    }
+
+    #[test]
+    fn the_unread_cache_follows_every_change_to_the_rows() {
+        fn row(id: &str, highlight: bool) -> ChatMessage {
+            let mut row = ChatMessage::new_fmt("bob", id, "short").with_irc_metadata(
+                None,
+                Some(id.to_owned()),
+                None,
+            );
+            row.counts_unread = true;
+            row.is_highlight = highlight;
+            row
+        }
+        fn check(channel: &Channel, how: &str) {
+            let cached = (channel.first_unread_index(), channel.unread_mentions());
+            assert_eq!(cached, counted(channel), "{how}");
+        }
+        let mut channel = Channel::new();
+        channel.unread = 2;
+        check(&channel, "empty");
+        channel.messages.push_back(row("a", true));
+        check(&channel, "push_back");
+        channel.messages.push_back(row("b", false));
+        channel.messages.push_back(row("c", true));
+        check(&channel, "more rows");
+        channel.unread = 3;
+        check(&channel, "unread count");
+        channel.messages.push_front(row("z", true));
+        check(&channel, "push_front");
+        channel.messages.pop_front();
+        check(&channel, "pop_front");
+        channel.messages.extend([row("d", true)]);
+        check(&channel, "extend");
+        channel.push_trimmed(row("e", false), 3);
+        check(&channel, "push_trimmed");
+        for message in channel.messages.delivery_rows_mut() {
+            message.is_highlight = !message.is_highlight;
+        }
+        check(&channel, "delivery_rows_mut");
+        let target = channel.messages.back().unwrap().msgid.clone().unwrap();
+        channel
+            .messages
+            .reaction_target(&target)
+            .unwrap()
+            .is_highlight ^= true;
+        check(&channel, "reaction_target");
+        let mut echoed = row("echo", false);
+        echoed.content = "echo".into();
+        channel.messages.confirm_echo(0, &echoed);
+        check(&channel, "confirm_echo");
+        channel.redact_message("echo");
+        check(&channel, "redact");
+        channel
+            .messages
+            .retain(|row| row.msgid.as_deref() != Some("d"));
+        check(&channel, "retain");
+        // Same length, different rows: a replacement must not reuse an answer.
+        channel.unread = 1;
+        channel.replace_history([row("f", true)].into(), 100);
+        check(&channel, "replace_history");
+        channel.replace_history([row("g", false)].into(), 100);
+        check(&channel, "replace_history again");
+        channel.messages = vec![row("h", true), row("i", false)].into();
+        check(&channel, "assigned");
+        channel.messages.take_rows();
+        check(&channel, "take_rows");
+        channel.messages.push_back(row("j", true));
+        check(&channel, "after take_rows");
+        channel.messages.clear();
+        check(&channel, "clear");
     }
 
     #[test]
