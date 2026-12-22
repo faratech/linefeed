@@ -332,12 +332,17 @@ impl Settings {
 }
 
 /// Cached scrollback row height for one message, valid for one layout key
-/// (a hash of the content width and font sizes). A zero height means "never
-/// measured".
+/// (a hash of everything but the content width that shapes a row). A zero
+/// height means "never measured".
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RowHeightEntry {
     pub key: u64,
     pub height: f32,
+    /// The content width the row was measured at.
+    pub width: f32,
+    /// The height also holds at any content width of at least this: nothing
+    /// in the row wrapped. Infinite for a row that wrapped (#465).
+    pub fit_width: f32,
 }
 
 /// A chat message with metadata

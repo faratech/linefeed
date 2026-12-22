@@ -42,7 +42,7 @@ pub use app::App;
 pub(crate) use app::MAIN_WINDOW_TITLE;
 pub(crate) use conversations::ConversationId;
 use conversations::ConversationStore;
-use formatting::{SegmentStyle, render_segments, with_mentions};
+use formatting::{SegmentStyle, one_line_width, render_segments, with_mentions};
 use helpers::{
     ctcp_action_text, epoch_time_formatted, format_ctcp_time, format_timestamp,
     local_utc_offset_secs, mask_matches, parse_ctcp, truncate_chars,
@@ -4239,22 +4239,31 @@ fn continues_previous(previous: Option<&ChatMessage>, msg: &ChatMessage) -> bool
     })
 }
 
-/// Hash of every input that shapes a scrollback row's height: the content
-/// width, the font sizes and family used by message rows, and the row
-/// arrangement. A change in any of them invalidates all cached row heights.
-fn row_layout_key(ui: &egui::Ui, content_width: f32, layout: RowLayout) -> u64 {
-    let body = ui.style().text_styles[&egui::TextStyle::Body]
-        .size
-        .to_bits();
-    let mono = ui.style().text_styles[&egui::TextStyle::Monospace]
-        .size
-        .to_bits();
+/// Room a row must have to spare before its height is trusted at another
+/// width: covers the pixel rounding between measuring its pieces one by one
+/// and laying them out together.
+const FIT_MARGIN: f32 = 4.0;
+
+/// Hash of every input but the content width that shapes a scrollback row's
+/// height: the font sizes and family used by message rows, the pixel density
+/// text is rounded to, and the row arrangement. A change in any of them
+/// invalidates all cached row heights. The width is judged per row, see
+/// `RowHeightEntry`.
+fn row_layout_key(ui: &egui::Ui, layout: RowLayout) -> u64 {
+    let size = |style| ui.style().text_styles[&style].size.to_bits() as u64;
+    let body = size(egui::TextStyle::Body);
+    let mono = size(egui::TextStyle::Monospace);
+    let small = size(egui::TextStyle::Small);
+    let padding = ui.spacing().button_padding.x.to_bits() as u64;
+    let density = ui.ctx().pixels_per_point().to_bits() as u64;
     let arrangement = (layout.time_width.to_bits() as u64) << 2
         | (layout.stacked as u64) << 1
         | (theme::metrics(ui.ctx()).message_font == theme::MessageFont::Monospace) as u64;
-    (content_width.to_bits() as u64)
-        ^ (body as u64).rotate_left(32)
-        ^ (mono as u64).rotate_left(17)
+    body.rotate_left(32)
+        ^ mono.rotate_left(17)
+        ^ small.rotate_left(47)
+        ^ padding.rotate_left(7)
+        ^ density.wrapping_mul(0xff51_afd7_ed55_8ccd)
         ^ arrangement.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
 }
 
@@ -4287,11 +4296,20 @@ fn row_height(
     // The marker adds a line above the row, and a stacked row is a line
     // taller when it shows its nick.
     let place = (row.marker as u64) | ((row.layout.stacked && row.show_nick) as u64) << 1;
-    let layout_key = layout_key
+    let mut layout_key = layout_key
         ^ msg.presentation_revision.wrapping_mul(0x9e3779b97f4a7c15)
         ^ place.wrapping_mul(0x1656_67b1_9e37_79f9);
+    // A mention row sets our nick apart in bold, so a nick change can rewrap it.
+    if msg.is_highlight {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(row.my_nick, &mut hasher);
+        layout_key ^= std::hash::Hasher::finish(&hasher);
+    }
     let cached = msg.row_height.get();
-    if cached.key == layout_key && cached.height > 0.0 {
+    if cached.key == layout_key
+        && cached.height > 0.0
+        && (cached.width == content_width || content_width >= cached.fit_width)
+    {
         return cached.height;
     }
     stats.measured += 1;
@@ -4302,11 +4320,20 @@ fn row_height(
     let scratch_rect = egui::Rect::from_min_size(scratch_origin, egui::vec2(content_width, 0.0));
     let mut scratch = ui.new_child(egui::UiBuilder::new().max_rect(scratch_rect));
     scratch.disable();
-    draw_chat_row(&mut scratch, msg, row);
+    // How much width the tightest part of the row has left over.
+    let mut slack = f32::INFINITY;
+    draw_chat_row_measuring(&mut scratch, msg, row, Some(&mut slack));
     let h = scratch.min_rect().height();
+    let fit_width = if slack >= FIT_MARGIN {
+        content_width - slack + FIT_MARGIN
+    } else {
+        f32::INFINITY
+    };
     msg.row_height.set(RowHeightEntry {
         key: layout_key,
         height: h,
+        width: content_width,
+        fit_width,
     });
     h
 }
@@ -4391,6 +4418,17 @@ fn draw_chat_row(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     row: &RowContext,
+) -> Option<message_ui::MessageAction> {
+    draw_chat_row_measuring(ui, msg, row, None)
+}
+
+/// `draw_chat_row`, also noting in `slack` how much narrower the row could be
+/// before anything in it wraps.
+fn draw_chat_row_measuring(
+    ui: &mut egui::Ui,
+    msg: &ChatMessage,
+    row: &RowContext,
+    mut slack: Option<&mut f32>,
 ) -> Option<message_ui::MessageAction> {
     let palette = theme::palette(ui.ctx());
     let metrics = theme::metrics(ui.ctx());
@@ -4489,6 +4527,7 @@ fn draw_chat_row(
                     &palette,
                     &metrics,
                     &mut action,
+                    slack.as_deref_mut(),
                 );
             });
         });
@@ -4519,26 +4558,35 @@ fn draw_row_text(
     palette: &theme::Palette,
     metrics: &theme::Metrics,
     action: &mut Option<message_ui::MessageAction>,
+    mut slack: Option<&mut f32>,
 ) {
+    // What each part would need on one line, against what it has.
+    let slack_wanted = slack.is_some();
+    let column = ui.available_width();
+    let mut fit = |need: f32| {
+        if let Some(slack) = slack.as_deref_mut() {
+            *slack = slack.min(column - need);
+        }
+    };
     let monospace = metrics.message_font == theme::MessageFont::Monospace;
     if monospace {
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         ui.style_mut().override_font_id = Some(font);
     }
-    if let Some(reply_to) = &msg.reply_to
-        && ui
-            .link(
-                RichText::new(format!(
-                    "↪ {}",
-                    msg.reply_preview
-                        .as_deref()
-                        .unwrap_or("Message unavailable · view context")
-                ))
-                .small(),
-            )
-            .clicked()
-    {
-        *action = Some(message_ui::MessageAction::Reveal(reply_to.clone()));
+    if let Some(reply_to) = &msg.reply_to {
+        let quote = RichText::new(format!(
+            "↪ {}",
+            msg.reply_preview
+                .as_deref()
+                .unwrap_or("Message unavailable · view context")
+        ))
+        .small();
+        if slack_wanted {
+            fit(one_line_width(ui, quote.clone()));
+        }
+        if ui.link(quote).clicked() {
+            *action = Some(message_ui::MessageAction::Reveal(reply_to.clone()));
+        }
     }
     let style = |color| SegmentStyle {
         color,
@@ -4550,10 +4598,17 @@ fn draw_row_text(
         link: palette.accent,
         bold: (!monospace).then(fonts::semibold),
     };
+    let mut text_width = slack_wanted.then_some(0.0);
     if msg.is_system {
         ui.scope(|ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
-            render_segments(ui, msg.render_segments(), &style(palette.muted), None);
+            render_segments(
+                ui,
+                msg.render_segments(),
+                &style(palette.muted),
+                None,
+                text_width.as_mut(),
+            );
         });
     } else if msg.is_action {
         let italic: Vec<_> = msg
@@ -4574,24 +4629,39 @@ fn draw_row_text(
                     .italics()
                     .color(nick_color),
             ),
+            text_width.as_mut(),
         );
     } else if msg.is_highlight {
         let marked = with_mentions(msg.render_segments(), row.my_nick, palette.mention);
-        render_segments(ui, &marked, &style(palette.text), None);
+        render_segments(ui, &marked, &style(palette.text), None, text_width.as_mut());
     } else {
-        render_segments(ui, msg.render_segments(), &style(palette.text), None);
+        render_segments(
+            ui,
+            msg.render_segments(),
+            &style(palette.text),
+            None,
+            text_width.as_mut(),
+        );
+    }
+    if let Some(width) = text_width {
+        fit(width);
     }
     match &msg.delivery {
         message_ui::MessageDelivery::Queued { .. } => {
-            ui.label(RichText::new("Queued").small().color(palette.muted));
+            let state = RichText::new("Queued").small().color(palette.muted);
+            if slack_wanted {
+                fit(one_line_width(ui, state.clone()));
+            }
+            ui.label(state);
         }
         message_ui::MessageDelivery::Uncertain => {
-            ui.label(
-                RichText::new("Delivery uncertain")
-                    .small()
-                    .color(palette.mention),
-            )
-            .on_hover_text(
+            let state = RichText::new("Delivery uncertain")
+                .small()
+                .color(palette.mention);
+            if slack_wanted {
+                fit(one_line_width(ui, state.clone()));
+            }
+            ui.label(state).on_hover_text(
                 "The connection ended before this send was confirmed. It will not be sent again automatically.",
             );
         }
@@ -4600,16 +4670,22 @@ fn draw_row_text(
     if !msg.reactions.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let mut width = 0.0;
             for group in &msg.reactions {
                 let own = group
                     .actors
                     .iter()
                     .any(|actor| actor.eq_ignore_ascii_case(row.my_nick));
+                let chip = RichText::new(format!("{} {}", group.emoji, group.actors.len())).small();
+                if slack_wanted {
+                    // The button's padding, its outline and the gap after it.
+                    width += one_line_width(ui, chip.clone())
+                        + 2.0 * ui.spacing().button_padding.x
+                        + ui.spacing().item_spacing.x
+                        + 2.0;
+                }
                 if ui
-                    .selectable_label(
-                        own,
-                        RichText::new(format!("{} {}", group.emoji, group.actors.len())).small(),
-                    )
+                    .selectable_label(own, chip)
                     .on_hover_text(group.actors.join(", "))
                     .clicked()
                 {
@@ -4619,6 +4695,7 @@ fn draw_row_text(
                     ));
                 }
             }
+            fit(width);
         });
     }
 }
@@ -9176,7 +9253,7 @@ impl Session {
                     stacked: content_width < STACK_BELOW_WIDTH,
                     time_width: self.time_column_width(ui, msgs),
                 };
-                let layout_key = row_layout_key(ui, content_width, layout);
+                let layout_key = row_layout_key(ui, layout);
                 // The row "New messages" is drawn above: the one after the
                 // last read row, when a row follows it.
                 let marker_index = if unread_from_start {
@@ -9707,6 +9784,8 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod drawing_tests;
 #[cfg(test)]
 mod identity_tests;
 
@@ -10302,7 +10381,7 @@ pub(crate) mod tests {
         let key = |layout: RowLayout| {
             let mut key = 0;
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                key = row_layout_key(ui, 600.0, layout);
+                key = row_layout_key(ui, layout);
             })
             .textures_delta
             .clear();
@@ -10382,7 +10461,7 @@ pub(crate) mod tests {
                     show_nick: true,
                     marker: false,
                 };
-                let key = row_layout_key(ui, width, layout);
+                let key = row_layout_key(ui, layout);
                 let mut stats = ScrollbackStats {
                     drawn: 0,
                     measured: 0,
