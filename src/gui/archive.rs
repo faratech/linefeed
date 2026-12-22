@@ -856,84 +856,29 @@ impl ScrubTargets {
 
 /// Byte patterns a journal line must contain to concern a scrub: every target
 /// id and msgid in the form serde_json writes it. A line holding none of them
-/// cannot be a targeted record, so it is never parsed. Matching uses a rolling
-/// hash per pattern length, with a byte comparison to confirm each hit.
-/// Patterns of one length, by rolling hash.
-type NeedleTable = HashMap<u64, Vec<Vec<u8>>>;
+/// cannot be a targeted record, so it is never parsed.
 struct NeedleSet {
-    groups: Vec<(usize, u64, NeedleTable)>,
-    /// An empty pattern would match everything; parse every line instead.
-    match_all: bool,
+    /// `None` if the matcher could not be built: then every line is parsed.
+    matcher: Option<aho_corasick::AhoCorasick>,
 }
 impl NeedleSet {
-    const BASE: u64 = 0x0000_0100_0000_01b3;
-    fn hash(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0u64, |hash, byte| {
-            hash.wrapping_mul(Self::BASE)
-                .wrapping_add(u64::from(*byte) + 1)
-        })
-    }
     fn new(targets: &ScrubTargets) -> Self {
-        let escaped = |text: &str| {
+        let escaped = |text: &String| {
             let quoted = serde_json::to_string(text).unwrap_or_default();
             quoted
                 .get(1..quoted.len().saturating_sub(1))
                 .unwrap_or_default()
-                .as_bytes()
-                .to_vec()
+                .to_string()
         };
-        let mut by_len: HashMap<usize, NeedleTable> = HashMap::new();
-        let mut match_all = false;
-        for text in targets.ids.iter().chain(targets.msgids.keys()) {
-            let needle = escaped(text);
-            if needle.is_empty() {
-                match_all = true;
-                continue;
-            }
-            let bucket = by_len.entry(needle.len()).or_default();
-            let list = bucket.entry(Self::hash(&needle)).or_default();
-            if !list.contains(&needle) {
-                list.push(needle);
-            }
+        let needles = targets.ids.iter().chain(targets.msgids.keys()).map(escaped);
+        Self {
+            matcher: aho_corasick::AhoCorasick::new(needles).ok(),
         }
-        let groups = by_len
-            .into_iter()
-            .map(|(len, table)| {
-                let pow = (1..len).fold(1u64, |pow, _| pow.wrapping_mul(Self::BASE));
-                (len, pow, table)
-            })
-            .collect();
-        Self { groups, match_all }
     }
     fn found_in(&self, haystack: &[u8]) -> bool {
-        if self.match_all {
-            return true;
-        }
-        for (len, pow, table) in &self.groups {
-            let len = *len;
-            if haystack.len() < len {
-                continue;
-            }
-            let mut hash = Self::hash(&haystack[..len]);
-            let mut at = 0;
-            loop {
-                if table
-                    .get(&hash)
-                    .is_some_and(|list| list.iter().any(|n| n[..] == haystack[at..at + len]))
-                {
-                    return true;
-                }
-                if at + len == haystack.len() {
-                    break;
-                }
-                hash = hash
-                    .wrapping_sub((u64::from(haystack[at]) + 1).wrapping_mul(*pow))
-                    .wrapping_mul(Self::BASE)
-                    .wrapping_add(u64::from(haystack[at + len]) + 1);
-                at += 1;
-            }
-        }
-        false
+        self.matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(haystack))
     }
 }
 
@@ -2342,6 +2287,24 @@ fn apply_event(
     // Exact count is refreshed at barriers, avoiding a table scan per incoming row.
 }
 
+/// Whether this redaction has nothing left to do: its tombstone is stored,
+/// and the scrubbed marker, present only while every known redaction has been
+/// erased from the journals, stands (#462).
+fn already_erased(
+    db: &Connection,
+    conversation: &ConversationKey,
+    msgid: &str,
+) -> Result<bool, String> {
+    let conversation = serde_json::to_string(conversation).map_err(describe)?;
+    db.one(
+        "SELECT EXISTS(SELECT 1 FROM journal_manifest WHERE id=?1)
+           AND EXISTS(SELECT 1 FROM tombstones WHERE conversation=?2 AND msgid=?3)",
+        params![SCRUBBED_MARKER, conversation, msgid],
+        |r| r.get(0),
+    )
+    .map_err(describe)
+}
+
 fn drain_redactions(
     db: &Connection,
     journal: &mut Option<ArchiveJournal>,
@@ -2352,6 +2315,10 @@ fn drain_redactions(
     let mut applied = Vec::new();
     let mut failure = None;
     while let Some((conversation, msgid)) = pending.next() {
+        // The memory-only archive has no journal to have erased anything from.
+        if journal.is_some() && already_erased(db, &conversation, &msgid)? {
+            continue;
+        }
         let event = JournalEvent::Redact {
             conversation: conversation.clone(),
             msgid: msgid.clone(),
@@ -2718,6 +2685,11 @@ impl Intake<'_> {
         sources.push((self.journal.name.clone(), hex_digest(&Sha256::new())));
         save_journal_manifest(&db, &sources)?;
         note_all_redacted_lines(&db, self.client)?;
+
+        // Redactions the server replayed, erased in an earlier session.
+        self.redactions.retain(|(conversation, msgid)| {
+            !already_erased(&db, conversation, msgid).unwrap_or(false)
+        });
 
         // Ids journaled with a body that the index says is redacted.
         let mut stale = Vec::new();
@@ -4855,6 +4827,25 @@ mod tests {
             let found: Vec<&str> = found.iter().map(|row| row.body.as_str()).collect();
             assert_eq!(found, expected, "context of row {center}");
         }
+    }
+
+    #[test]
+    fn a_redaction_already_erased_is_not_journaled_again() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        assert!(service.client.upsert(record("#a", "erase me", "one")));
+        service.client.redact(conversation("#a"), "one".into());
+        close(service);
+        // A server replays old redactions after every reconnect (#462).
+        let service = ArchiveService::open(&root.0);
+        synced(&service);
+        let before = journal_bytes(&root).len();
+        service.client.redact(conversation("#a"), "one".into());
+        synced(&service);
+        assert_eq!(journal_bytes(&root).len(), before);
+        service.client.redact(conversation("#a"), "two".into());
+        synced(&service);
+        assert!(journal_bytes(&root).len() > before);
     }
 
     #[test]
