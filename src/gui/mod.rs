@@ -17,6 +17,7 @@ mod history_regressions;
 pub(crate) mod identity;
 mod logging;
 mod message_ui;
+mod queries;
 mod scrollback;
 mod search;
 mod snap;
@@ -528,6 +529,7 @@ pub struct Session {
     redacted_history_version: u64,
     automation: std::sync::Arc<automation::AutomationConfig>,
     macro_jobs: VecDeque<automation::MacroJob>,
+    queries: queries::Queries,
     next_macro_at: std::time::Instant,
     automation_send_failed: bool,
     account_history: auth_history::AccountHistory,
@@ -803,6 +805,7 @@ impl Session {
         Self {
             automation: std::sync::Arc::new(automation::AutomationConfig::default()),
             macro_jobs: VecDeque::new(),
+            queries: Default::default(),
             next_macro_at: std::time::Instant::now(),
             automation_send_failed: false,
             account_history: auth_history::AccountHistory::default(),
@@ -1999,6 +2002,7 @@ impl Session {
         self.mark_pending_sends_uncertain();
         self.message_ui = Default::default();
         self.macro_jobs.clear();
+        self.queries = Default::default();
         self.reset_history_authentication();
         // Auto-perform lines still waiting behind a login belong to the old
         // socket; the next 001 rebuilds the queue from the configuration.
@@ -3437,6 +3441,7 @@ impl Session {
 
     fn reset_session_state(&mut self) {
         self.macro_jobs.clear();
+        self.queries = Default::default();
         self.reset_history_authentication();
         self.clear_update_restore();
         self.events.push(SessionEvent::EndpointChanged);
@@ -6665,6 +6670,9 @@ impl Session {
         {
             self.abandon_refused_join(channel);
         }
+        // Printed for a query the user typed (#438); the arms below still
+        // apply the reply to the channel.
+        let printed = self.query_reply(num, params);
         match num {
             RPL_SAVENICK => {
                 // ircu/IRCnet/Undernet force a rename on nick collision; the
@@ -6829,8 +6837,10 @@ impl Session {
                 if let Some(channel) = params.get(1) {
                     if let Some(ch) = self.channel_mut(channel) {
                         ch.set_topic(None, None, None);
-                        ch.push_trimmed(ChatMessage::system("No topic is set"), max);
-                    } else {
+                        if !printed {
+                            ch.push_trimmed(ChatMessage::system("No topic is set"), max);
+                        }
+                    } else if !printed {
                         self.add_message_to_current(ChatMessage::system(&format!(
                             "No topic is set for {}",
                             channel
@@ -6847,7 +6857,7 @@ impl Session {
                     // The setter and time arrive in a following 333; drop the
                     // previous topic's attribution until then.
                     ch.set_topic(Some(topic.clone()), None, None);
-                    if ch.topic.is_some() {
+                    if ch.topic.is_some() && !printed {
                         ch.push_trimmed(ChatMessage::system(&format!("Topic: {}", topic)), max);
                     }
                 }
@@ -6888,7 +6898,7 @@ impl Session {
 
                     let time_str = format_timestamp(ts);
                     let max = self.max_scrollback;
-                    if let Some(ch) = self.channel_mut(channel) {
+                    if !printed && let Some(ch) = self.channel_mut(channel) {
                         ch.push_trimmed(
                             ChatMessage::system(&format!(
                                 "Topic set by {} on {}",
@@ -7496,7 +7506,10 @@ impl Session {
                 // are answered in the order they were sent, so each 315
                 // completes only the oldest request for this channel; the
                 // tokens of overlapping requests stay valid for their replies.
-                if let Some(mask) = params.get(1)
+                // A typed WHO's end marker must not retire the token of our
+                // own request for the same channel.
+                if !printed
+                    && let Some(mask) = params.get(1)
                     && let Some(index) = self.pending_whox.iter().position(|(_, channel)| {
                         self.network_support.identifiers_equal(channel, mask)
                     })
@@ -8569,6 +8582,7 @@ impl Session {
         };
         let upload_token_request = Self::outgoing_upload_token_request(&cmd);
         let account_whois = self.outgoing_account_whois(&cmd);
+        let queries = self.queries_in(&cmd);
         // Track intent only after the command really entered the transport.
         // Raw/tagged forms share the same leave/rejoin semantics.
         let parsed = if let IrcCommand::Raw(line) = &cmd {
@@ -8593,6 +8607,7 @@ impl Session {
             if let Some((targets, keys, joining)) = membership {
                 self.note_membership_intent(&targets, keys.as_deref(), joining);
             }
+            self.note_queries_sent(queries);
             if let Some(outgoing) = outgoing_history {
                 self.record_history_request(outgoing, history);
             }
