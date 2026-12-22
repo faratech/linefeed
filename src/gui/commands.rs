@@ -2034,7 +2034,7 @@ impl Session {
                             .filter(|line| !line.trim().is_empty())
                             .enumerate()
                             .map(|(i, line)| {
-                                let shown = if self.draft_is_sensitive(line) {
+                                let shown = if self.perform_line_is_sensitive(line) {
                                     "<credential command redacted>"
                                 } else {
                                     line
