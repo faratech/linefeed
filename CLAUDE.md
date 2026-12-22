@@ -54,8 +54,12 @@ python3 tools/test_build_tools.py
 
 ## Testing
 
-Tests live in inline `#[cfg(test)]` modules within each source file (no
-separate tests/ directory). Run a single test by its full module path:
+Tests live in inline `#[cfg(test)]` modules within each source file, or in a
+`*_tests.rs` / `session_regressions.rs` module next to it (no separate tests/
+directory). `#[ignore]`d `timed_*` tests are benchmarks: run them with
+`--release -- --ignored --nocapture --test-threads=1`.
+
+Run a single test by its full module path:
 
 ```bash
 cargo test --locked irc::message::tests::tag_values_are_unescaped
@@ -71,6 +75,9 @@ so they are the ones to extend for protocol/connection behavior changes.
 - `dev`: Fast incremental builds, no optimization
 - `release`: Thin LTO, parallel codegen - balance of speed and size
 - `dist`: Full LTO, single codegen unit - smallest binaries, slowest build
+
+`release` and `dist` build for size, except egui, epaint, emath and ecolor:
+frames are 16-39% faster with those at `opt-level = 3`, for about 0.6 MB.
 
 ## Releases
 
@@ -186,7 +193,8 @@ identity. Closing and reopening the same name must not revive stale UI work.
 - **theme.rs**, **fonts.rs**, **widgets.rs**: every colour and size comes from `theme::palette(ctx)` / `theme::metrics(ctx)`; control height lives in egui's `spacing.interact_size.y` (`theme::control_height(ui)`). Drawing code never writes a `Color32` literal: only the mIRC colour tables do. This build has no built-in egui fonts, so `fonts::install` loads system faces; the `semibold` family falls back to the proportional face. `gui::tests` paint the main window and Settings in both themes and check every text against the palette's grounds
 - **types.rs**: All data structures, Settings load/save, Channel user management with server-aware mode sorting and casemapping-aware keys
 - **logging.rs**: irssi-compatible text logs and exact physical spans for archive deduplication; history loading and rotation detection
-- **gui/archive.rs**, **search.rs**: authoritative structured JSONL history, rebuildable SQLite FTS index, background import/search/context, scoped permanent redaction
+- **gui/archive.rs**, **search.rs**: authoritative structured JSONL history, rebuildable SQLite FTS index, background import/search/context, scoped permanent redaction. An event reaches the journal before the index; the journal manifest is saved only when the index holds everything the journals do, and an unchanged start then replays nothing. While replaying, keep draining the queue: a quit or a redaction must not wait for it
+- **gui/queries.rs**: every outgoing WHO/NAMES/TOPIC/MODE is recorded in wire order; only replies to typed ones are printed, in the window they were typed in
 - **gui/identity.rs**, **workspace.rs**: persistent logical network/message identity and private background workspace snapshots; never persist runtime connection/conversation IDs
 - **gui/message_ui.rs**, **attention.rs**: validated atomic chat sends, reply/reaction/typing state, read anchors, per-conversation notification rules and activity references
 - **gui/automation.rs**, **actions.rs**: bounded parameterized command plans, private alias configuration, configurable actions and window switcher

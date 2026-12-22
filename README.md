@@ -378,6 +378,7 @@ src/
 │   ├── view.rs          # Drawing one window's contents
 │   ├── types.rs         # Data structures, settings
 │   ├── commands.rs      # Slash command processing
+│   ├── queries.rs       # Replies to typed WHO, NAMES, TOPIC and MODE queries
 │   ├── dialogs.rs       # Settings, connect, channel list dialogs
 │   ├── formatting.rs    # IRC color parsing, text rendering
 │   ├── scrollback.rs   # In-memory message indexes and reply previews
@@ -394,7 +395,7 @@ src/
 
 Linefeed is designed for low resource usage:
 
-- **Adaptive refresh rate**: Reduces from 100ms to 500ms when idle
+- **Adaptive refresh rate**: Reduces from 100ms to 500ms when idle, and stops while disconnected with nothing to do
 - **Minimized optimization**: Nothing is drawn while minimized; connections are still serviced 4 times a second
 - **System tray mode**: Near-zero CPU when hidden to tray (Windows)
 - **Batch message processing**: Handles high-traffic events smoothly
