@@ -309,7 +309,8 @@ impl Session {
         let pass = ui.ctx().cumulative_pass_nr();
         let mut open = ui
             .data(|data| data.get_temp::<u64>(id))
-            .is_some_and(|last| pass.saturating_sub(last) <= 1);
+            .and_then(|last| pass.checked_sub(last))
+            .is_some_and(|passes| passes <= 1);
         if button.clicked() {
             open = !open;
         }

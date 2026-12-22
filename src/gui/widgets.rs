@@ -192,8 +192,9 @@ pub(crate) fn list_row_sensing(
 }
 
 /// `ScrollArea::show_rows` for rows that take keyboard focus. Only the rows
-/// in view are built, however long the list is (#470), and one more on each
-/// side so that Tab can step past either edge. A row's widgets keep their
+/// in view are built, however long the list is (#470), and two more on each
+/// side so that Tab and the arrow keys can step past either edge, over a
+/// heading that takes no focus if need be. A row's widgets keep their
 /// ids, and so their focus, wherever it scrolls to: `show_rows` counts one
 /// id per row, which a row drawn with a child `Ui` overruns.
 pub(crate) fn virtual_rows(
@@ -208,9 +209,9 @@ pub(crate) fn virtual_rows(
         let pitch = row_height + spacing;
         ui.set_height((pitch * rows as f32 - spacing).max(0.0));
         let first = ((viewport.min.y / pitch).floor().max(0.0) as usize)
-            .saturating_sub(1)
+            .saturating_sub(2)
             .min(rows);
-        let last = ((viewport.max.y / pitch).ceil().max(0.0) as usize + 1).min(rows);
+        let last = ((viewport.max.y / pitch).ceil().max(0.0) as usize + 2).min(rows);
         let content = ui.max_rect();
         let base = ui.scope_id();
         for row in first..last {

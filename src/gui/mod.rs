@@ -9439,14 +9439,26 @@ impl Session {
         let mut first_fraction = 0.0;
         let pending_offset = self.timeline.borrow_mut().pending_offset.take();
         let held = std::mem::take(&mut self.timeline.borrow_mut().held);
-        let held_in = self.timeline.borrow().held_in;
+        // Where that was, when this is another scroll area: maximized,
+        // floating and detached windows scroll separately, and the place being
+        // read goes along from one to the next.
+        let area = ui.scope_id();
+        let elsewhere = {
+            let timeline = self.timeline.borrow();
+            timeline
+                .held_in
+                .filter(|held_in| *held_in != area)
+                .map(|_| timeline.scroll_offset)
+        };
         let mut now_held = Vec::new();
         // How far the rows on screen moved within the content since last time.
         let mut shift = None;
         let mut widest_time = "";
         let mut scroll_area = ScrollArea::vertical();
         if let Some(offset) = pending_offset {
-            scroll_area = scroll_area.vertical_scroll_offset(offset);
+            // egui stops at the end of the content by itself, but overflows on
+            // the f32::MAX that asks for the end.
+            scroll_area = scroll_area.vertical_scroll_offset(offset.min(1e7));
         }
         let output = scroll_area
             .id_salt(("chat_scrollback", self.id, self.current_conversation))
@@ -9539,11 +9551,13 @@ impl Session {
                     if row_time(msg).len() > widest_time.len() {
                         widest_time = row_time(msg);
                     }
-                    if shift.is_none()
+                    if !stick
+                        && shift.is_none()
                         && let Some((_, top, tall)) =
                             held.iter().find(|(key, ..)| *key == msg.message_key)
                     {
-                        let part = ((viewport.min.y - top) / tall.max(1.0)).clamp(0.0, 1.0);
+                        let from = elsewhere.unwrap_or(viewport.min.y);
+                        let part = ((from - top) / tall.max(1.0)).clamp(0.0, 1.0);
                         shift = Some((y + part * height) - (top + part * tall));
                     }
                     // A few, in case the first one is trimmed or redacted.
@@ -9713,15 +9727,23 @@ impl Session {
         // Stay with the text being read. Adding the rows' movement to wherever
         // this frame's scrolling ended leaves the wheel, dragging and paging
         // untouched. At the bottom, egui follows the newest row itself.
-        let correction = shift
-            .filter(|shift: &f32| {
-                held_in == Some(output.id) && !stick && reveal_offset.is_none() && shift.abs() > 0.5
-            })
-            .map(|shift| (output.state.clamped_offset().y + shift).max(0.0));
+        let correction = if elsewhere.is_some() && (pending_offset.is_some() || at_bottom && stick)
+        {
+            None
+        } else if elsewhere.is_some() && stick {
+            // This area may have been left scrolled up.
+            Some(f32::MAX)
+        } else {
+            let from = elsewhere.unwrap_or(output.state.clamped_offset().y);
+            shift
+                .filter(|shift: &f32| !stick && (elsewhere.is_some() || shift.abs() > 0.5))
+                .map(|shift| (from + shift).max(0.0))
+        }
+        .filter(|_| reveal_offset.is_none());
         {
             let mut timeline = self.timeline.borrow_mut();
             timeline.held = now_held;
-            timeline.held_in = Some(output.id);
+            timeline.held_in = Some(area);
             timeline.scroll_offset = output.state.clamped_offset().y;
             timeline.viewport_height = output.inner_rect.height();
             timeline.max_offset = (output.content_size.y - timeline.viewport_height).max(0.0);

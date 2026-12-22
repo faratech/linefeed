@@ -76,9 +76,9 @@ pub(crate) struct TimelineView {
     /// in the scrolled content: what keeps the reading position when rows
     /// above it appear, go or change height (#436).
     pub held: Vec<(String, f32, f32)>,
-    /// The scroll area `held` was laid out in. A window has one for each
-    /// place it can be in (maximized, floating, detached), each with an
-    /// offset of its own that says nothing about the others.
+    /// The part of the interface `held` was laid out in. A window has a
+    /// scroll area for each place it can be in (maximized, floating,
+    /// detached), each with an offset of its own.
     pub held_in: Option<egui::Id>,
     /// The longest timestamp among the rows last laid out. History keeps the
     /// format it was stamped in, so the newest row need not be the widest.

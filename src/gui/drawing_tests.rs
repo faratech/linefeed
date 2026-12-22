@@ -263,10 +263,10 @@ fn the_reading_position_holds_while_rows_above_it_change() {
     }
 }
 
-/// Maximized, floating and detached, a window scrolls each on its own: rows
-/// that wrap differently in one must not move the others.
+/// Maximized, floating and detached, a window is drawn in different scroll
+/// areas, each with an offset of its own: the place being read goes along.
 #[test]
-fn the_reading_position_survives_switching_layouts() {
+fn the_reading_position_follows_into_another_layout() {
     let mut app = session();
     open(&mut app, chatter(0..300));
     let ctx = egui::Context::default();
@@ -282,23 +282,38 @@ fn the_reading_position_survives_switching_layouts() {
             .clear();
         }
     };
-    let mut start = Vec::new();
-    for (name, width, part) in [("maximized", 900.0, 0.5), ("floating", 420.0, 0.3)] {
-        draw(&mut app, name, width);
-        {
-            let mut timeline = app.timeline.borrow_mut();
-            timeline.pending_offset = Some(timeline.max_offset * part);
-            timeline.anchor.get_or_insert_default().at_bottom = false;
-        }
-        draw(&mut app, name, width);
-        start.push(reading(&app));
+    draw(&mut app, "maximized", 900.0);
+    {
+        let mut timeline = app.timeline.borrow_mut();
+        timeline.pending_offset = Some(timeline.max_offset / 2.0);
+        timeline.anchor.get_or_insert_default().at_bottom = false;
     }
+    draw(&mut app, "maximized", 900.0);
+    let start = reading(&app);
     for round in 0..5 {
-        draw(&mut app, "maximized", 900.0);
-        assert_held(&app, &start[0], &format!("maximized, round {round}"));
         draw(&mut app, "floating", 420.0);
-        assert_held(&app, &start[1], &format!("floating, round {round}"));
+        assert_eq!(reading(&app).0, start.0, "floating, round {round}");
+        draw(&mut app, "maximized", 900.0);
+        assert_held(&app, &start, &format!("maximized, round {round}"));
     }
+    // Reading on in one layout moves the place in both.
+    app.timeline.borrow_mut().pending_offset = Some(200.0);
+    draw(&mut app, "maximized", 900.0);
+    let moved = reading(&app);
+    assert_ne!(moved.0, start.0);
+    draw(&mut app, "floating", 420.0);
+    assert_eq!(reading(&app).0, moved.0, "after scrolling");
+    // At the bottom, each layout shows its newest row.
+    app.timeline
+        .borrow_mut()
+        .anchor
+        .get_or_insert_default()
+        .at_bottom = true;
+    app.timeline.borrow_mut().pending_offset = Some(f32::MAX);
+    draw(&mut app, "floating", 420.0);
+    draw(&mut app, "maximized", 900.0);
+    let timeline = app.timeline.borrow();
+    assert!(timeline.max_offset - timeline.scroll_offset < 2.0);
 }
 
 #[test]
@@ -819,14 +834,19 @@ fn arrows_walk_the_whole_people_list_and_tab_leaves_it() {
     let mut app = session();
     let mut channel = Channel::new();
     channel.joined = true;
-    for n in 0..200 {
-        channel.add_user(&format!("user{n:03}"), super::types::UserMode::Normal);
+    // Role headings take no focus: the arrows have to step over them.
+    use super::types::UserMode::{Normal, Op, Voice};
+    for (role, mode, count) in [("op", Op, 22), ("voice", Voice, 3), ("user", Normal, 22)] {
+        for n in 0..count {
+            channel.add_user(&format!("{role}{n:03}"), mode);
+        }
     }
     app.conversations.insert("#chan".to_string(), channel);
     app.select_target("#chan");
     let ctx = egui::Context::default();
     let shown = painted(&mut app, &ctx, 900.0, Vec::new(), window);
-    assert!(!on_screen(&shown, "user060"), "the list fits on one screen");
+    assert!(on_screen(&shown, "op000"));
+    assert!(!on_screen(&shown, "voice000"), "a group fits on one screen");
     let press = |app: &mut Session, key: egui::Key, modifiers: egui::Modifiers| {
         let event = egui::Event::Key {
             key,
@@ -845,28 +865,35 @@ fn arrows_walk_the_whole_people_list_and_tab_leaves_it() {
     let in_list = || {
         ctx.memory(|memory| memory.focused())
             .and_then(|id| ctx.read_response(id))
-            .is_some_and(|response| response.rect.left() > 700.0 && response.rect.top() > 60.0)
+            .is_some_and(|response| response.rect.left() > 720.0 && response.rect.top() > 36.0)
     };
-    // Backwards from the composer, past its buttons, is the people list.
+    // Backwards from the composer, past the buttons and the panel's edge,
+    // is the people list.
     let composer = egui::Id::unique(("composer", app.id, app.current_conversation));
     ctx.memory_mut(|memory| memory.request_focus(composer));
     painted(&mut app, &ctx, 900.0, Vec::new(), window);
-    for _ in 0..5 {
+    for _ in 0..10 {
         press(&mut app, egui::Key::Tab, egui::Modifiers::SHIFT);
         if in_list() {
             break;
         }
     }
     assert!(in_list(), "Shift+Tab did not reach the list");
-    let mut shown = Vec::new();
-    for _ in 0..60 {
-        shown = press(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    // Down to the last person and up to the first, across both headings.
+    for (arrow, last) in [
+        (egui::Key::ArrowDown, "user021"),
+        (egui::Key::ArrowUp, "op000"),
+    ] {
+        let mut shown = Vec::new();
+        for _ in 0..46 {
+            shown = press(&mut app, arrow, egui::Modifiers::NONE);
+            if on_screen(&shown, last) {
+                break;
+            }
+        }
+        assert!(on_screen(&shown, last), "stopped before {last}: {shown:?}");
+        assert!(in_list(), "the arrows left the list");
     }
-    assert!(
-        on_screen(&shown, "user060"),
-        "the arrows stopped before user060: {shown:?}"
-    );
-    assert!(in_list(), "the arrows left the list");
     press(&mut app, egui::Key::Tab, egui::Modifiers::NONE);
     assert!(
         ctx.memory(|memory| memory.focused()).is_some() && !in_list(),
@@ -885,4 +912,28 @@ fn the_narrow_people_list_does_not_reopen_on_its_own() {
     painted(&mut app, &ctx, 360.0, Vec::new(), window);
     let shown = painted(&mut app, &ctx, 360.0, Vec::new(), window);
     assert!(!on_screen(&shown, "zed"), "the list opened by itself");
+}
+
+/// A detached window counts its passes from zero each time it is opened.
+#[test]
+fn the_narrow_people_list_does_not_reopen_in_a_new_window() {
+    let (mut app, _, _rx) = narrow_people();
+    let ctx = egui::Context::default();
+    let id = std::cell::Cell::new(None);
+    let draw = |app: &mut Session| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(360.0);
+            id.set(Some(ui.scope_id()));
+            app.draw_target(ui, "network", &mut |_| {});
+        })
+        .textures_delta
+        .clear();
+    };
+    draw(&mut app);
+    // As left behind by a window that had been open for much longer.
+    let key = id.get().unwrap().with(("people_overlay", app.id, "#chan"));
+    ctx.data_mut(|data| data.insert_temp(key, 10_000_u64));
+    draw(&mut app);
+    let open = ctx.data(|data| data.get_temp::<u64>(key));
+    assert_eq!(open, None, "the list opened by itself");
 }

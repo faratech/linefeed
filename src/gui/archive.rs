@@ -2393,7 +2393,8 @@ fn drain_redactions(
     let mut failure = None;
     while let Some((conversation, msgid)) = pending.next() {
         // The memory-only archive has no journal to have erased anything from.
-        if journal.is_some() && already_erased(db, &conversation, &msgid)? {
+        // If that cannot be read, it is journaled like any other.
+        if journal.is_some() && already_erased(db, &conversation, &msgid).unwrap_or(false) {
             continue;
         }
         let event = JournalEvent::Redact {
