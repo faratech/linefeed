@@ -347,7 +347,6 @@ fn painted(
     found
 }
 
-#[allow(dead_code)]
 fn button(position: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
     egui::Event::PointerButton {
         pos: position,
@@ -357,7 +356,6 @@ fn button(position: egui::Pos2, button: egui::PointerButton, pressed: bool) -> e
     }
 }
 
-#[allow(dead_code)]
 /// Click at `position` and return what is on screen afterwards.
 fn click(
     app: &mut Session,
@@ -383,7 +381,6 @@ fn scrollback(app: &mut Session, ui: &mut egui::Ui) {
     app.draw_scrollback(ui, 550.0);
 }
 
-#[allow(dead_code)]
 fn rect_of(shown: &[(String, egui::Rect)], text: &str) -> egui::Rect {
     shown
         .iter()
@@ -612,4 +609,126 @@ fn a_right_click_anywhere_on_a_message_opens_its_menu() {
         missed.is_empty(),
         "right click opened no menu on {missed:?}"
     );
+}
+
+fn window(app: &mut Session, ui: &mut egui::Ui) {
+    app.draw_target(ui, "network", &mut |_| {});
+}
+
+/// A narrow window on a channel of two, with its people list open.
+fn narrow_people() -> (
+    Session,
+    egui::Context,
+    tokio::sync::mpsc::UnboundedReceiver<IrcCommand>,
+) {
+    let mut app = session();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    app.test_set_sender(tx);
+    app.test_set_connected(true);
+    let mut channel = Channel::new();
+    channel.joined = true;
+    for nick in ["zed", "yara"] {
+        channel.add_user(nick, super::types::UserMode::Normal);
+    }
+    app.conversations.insert("#chan".to_string(), channel);
+    app.select_target("#chan");
+    let ctx = egui::Context::default();
+    let shown = painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    assert!(!on_screen(&shown, "zed"), "the list starts closed");
+    let button = rect_of(&shown, "2 people").center();
+    let shown = click(
+        &mut app,
+        &ctx,
+        360.0,
+        button,
+        egui::PointerButton::Primary,
+        window,
+    );
+    assert!(on_screen(&shown, "zed"), "the button opens the list");
+    (app, ctx, rx)
+}
+
+fn on_screen(shown: &[(String, egui::Rect)], text: &str) -> bool {
+    shown.iter().any(|(shown, _)| shown == text)
+}
+
+#[test]
+fn the_narrow_people_list_keeps_its_row_menu_and_double_click() {
+    let (mut app, ctx, mut rx) = narrow_people();
+    let shown = painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    let zed = rect_of(&shown, "zed").center();
+    let shown = click(
+        &mut app,
+        &ctx,
+        360.0,
+        zed,
+        egui::PointerButton::Secondary,
+        window,
+    );
+    assert!(
+        on_screen(&shown, "WHOIS"),
+        "right click shows the row's menu"
+    );
+    assert!(on_screen(&shown, "yara"), "the list stays under its menu");
+    let whois = rect_of(&shown, "WHOIS").center();
+    while rx.try_recv().is_ok() {}
+    let shown = click(
+        &mut app,
+        &ctx,
+        360.0,
+        whois,
+        egui::PointerButton::Primary,
+        window,
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(IrcCommand::Whois(_))),
+        "the menu item did nothing"
+    );
+    assert!(on_screen(&shown, "yara"), "using the menu closed the list");
+
+    // Long enough after the menu clicks not to be counted with them.
+    for _ in 0..40 {
+        painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    }
+    let zed = rect_of(&shown, "zed").center();
+    for _ in 0..2 {
+        painted(
+            &mut app,
+            &ctx,
+            360.0,
+            vec![
+                egui::Event::PointerMoved(zed),
+                button(zed, egui::PointerButton::Primary, true),
+                button(zed, egui::PointerButton::Primary, false),
+            ],
+            window,
+        );
+    }
+    assert_eq!(app.current_target_name(), Some("zed"), "double click");
+}
+
+#[test]
+fn the_narrow_people_list_closes_on_escape_and_outside_clicks() {
+    let (mut app, ctx, _rx) = narrow_people();
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    painted(&mut app, &ctx, 360.0, vec![escape], window);
+    let shown = painted(&mut app, &ctx, 360.0, Vec::new(), window);
+    assert!(!on_screen(&shown, "zed"), "Escape left the list open");
+
+    let (mut app, ctx, _rx) = narrow_people();
+    let shown = click(
+        &mut app,
+        &ctx,
+        360.0,
+        egui::pos2(20.0, 400.0),
+        egui::PointerButton::Primary,
+        window,
+    );
+    assert!(!on_screen(&shown, "zed"), "a click outside left it open");
 }
