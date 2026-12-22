@@ -1475,6 +1475,9 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS text_copies(generation TEXT NOT NULL,offset INTEGER NOT NULL,len INTEGER NOT NULL,
           digest TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(generation,offset,len,digest,id));
         CREATE TABLE IF NOT EXISTS journal_manifest(id INTEGER PRIMARY KEY,digest TEXT NOT NULL);
+        -- Merges and purges look both tables up by these columns, once or more per row (#458).
+        CREATE INDEX IF NOT EXISTS copy_record ON text_copies(id);
+        CREATE INDEX IF NOT EXISTS redirect_survivor ON redirects(survivor);
         PRAGMA user_version=2;")?;
     // An FTS5 delete appends a tombstone and leaves the deleted terms in the
     // segment b-tree until a merge; PRAGMA secure_delete does not reach them,
@@ -3706,6 +3709,31 @@ mod tests {
         execute_search(db, &SearchQuery::default(), &ArchiveClient::default(), 0)
             .unwrap()
             .0
+    }
+
+    fn plan(db: &Connection, sql: &str) -> String {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let unbound = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        steps.join("; ")
+    }
+    #[test]
+    fn merging_and_purging_records_never_scan_the_copy_or_redirect_tables() {
+        // One row per logged line: a scan per merged message is quadratic (#458).
+        let db = test_db();
+        for sql in [
+            "DELETE FROM text_copies WHERE id=?1",
+            "SELECT generation,offset,len,digest FROM text_copies WHERE id=?1",
+            "UPDATE redirects SET survivor=?1 WHERE survivor=?2",
+            "SELECT id FROM redirects WHERE survivor=?1",
+        ] {
+            let plan = plan(&db, sql);
+            assert!(!plan.contains("SCAN"), "{sql}: {plan}");
+        }
     }
 
     #[test]
