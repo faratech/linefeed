@@ -440,3 +440,20 @@ fn the_new_messages_marker_survives_losing_the_last_read_row() {
     assert!(at.top() > rect_of(&shown, "line 5").top());
     assert!(at.top() < rect_of(&shown, "line 7").top());
 }
+
+#[test]
+fn reactions_still_wait_for_their_message_after_many_that_never_came() {
+    let mut app = session();
+    open(&mut app, Vec::new());
+    for n in 0..600 {
+        app.apply_reaction("#chan", &format!("never-{n}"), "mallory", "x", true);
+    }
+    app.apply_reaction("#chan", "late", "alice", "👍", true);
+    let mut row = said("bob", "the message the reaction was for");
+    row.msgid = Some("late".into());
+    channel(&mut app).messages.push_back(row);
+    app.apply_pending_reactions("#chan", "late");
+    let reactions = &channel(&mut app).messages[0].reactions;
+    assert_eq!(reactions.len(), 1, "the newest early reaction was dropped");
+    assert_eq!(reactions[0].actors, ["alice"]);
+}
