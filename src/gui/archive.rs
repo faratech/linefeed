@@ -1496,6 +1496,9 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         -- Merges and purges look both tables up by these columns, once or more per row (#458).
         CREATE INDEX IF NOT EXISTS copy_record ON text_copies(id);
         CREATE INDEX IF NOT EXISTS redirect_survivor ON redirects(survivor);
+        -- A restored log is matched by position and content (#475).
+        CREATE INDEX IF NOT EXISTS copy_line ON text_copies(offset,len);
+        CREATE INDEX IF NOT EXISTS legacy_path ON legacy_sources(path);
         -- How much of each text log is imported, and what that part held (#459).
         CREATE TABLE IF NOT EXISTS log_progress(path TEXT PRIMARY KEY,generation TEXT NOT NULL,
           length INTEGER NOT NULL,digest TEXT NOT NULL);
@@ -3012,6 +3015,105 @@ fn purge_legacy_source(db: &Connection, source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether two log paths name the same conversation's log: the same file in
+/// the same network's folder, wherever the profile itself is.
+fn same_log(a: &str, b: &str) -> bool {
+    let name = |path: &str| {
+        let mut parts = path.rsplit(['/', '\\']).map(str::to_owned);
+        (parts.next(), parts.next())
+    };
+    name(a) == name(b)
+}
+
+/// Move archived messages logged on this very line to the file's present
+/// identity. Restoring a backup, moving the profile or, on Linux, a restart
+/// that renumbers the disks gives a log a new one; unrecognized, its lines
+/// would be imported beside their messages, redacted text included (#475).
+fn recognize_line(db: &Connection, line: &LogSpan, client: &ArchiveClient) -> Result<(), String> {
+    let copies: Vec<(String, String, String)> = db
+        .prepare_cached(
+            "SELECT c.generation,c.id,r.data FROM text_copies c JOIN records r ON r.id=c.id
+             WHERE c.offset=?1 AND c.len=?2 AND c.digest=?3",
+        )
+        .map_err(describe)?
+        .query_map(
+            params![line.offset as i64, line.len as i64, line.digest],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(describe)?
+        .collect::<Result<_, _>>()
+        .map_err(describe)?;
+    let mut moved = Vec::new();
+    for (generation, id, data) in copies {
+        let copy: ArchiveRecord = serde_json::from_str(&data).map_err(describe)?;
+        if copy.legacy {
+            continue;
+        }
+        if generation == line.generation {
+            return Ok(());
+        }
+        if copy
+            .text_span
+            .is_some_and(|span| same_log(&span.path, &line.path))
+        {
+            moved.push((generation, id, copy.redacted));
+        }
+    }
+    for (generation, id, redacted) in moved {
+        db.run(
+            "UPDATE OR REPLACE text_copies SET generation=?1
+             WHERE generation=?2 AND offset=?3 AND len=?4 AND digest=?5 AND id=?6",
+            params![
+                line.generation,
+                generation,
+                line.offset as i64,
+                line.len as i64,
+                line.digest,
+                id
+            ],
+        )
+        .map_err(describe)?;
+        if redacted {
+            client.note_redacted_lines(vec![(
+                line.generation.clone(),
+                line.offset,
+                line.len,
+                line.digest.clone(),
+            )]);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a log that has not changed was imported beside its own messages by
+/// a version that did not recognize them (#475). Asked once per log: the
+/// progress row, which those versions did not keep, records the answer.
+fn imported_twice(db: &Connection, source: &str, generation: &str) -> Result<bool, String> {
+    let exists = |sql: &str| {
+        db.one(sql, [source], |r| r.get::<_, bool>(0))
+            .map_err(describe)
+    };
+    if exists("SELECT EXISTS(SELECT 1 FROM log_progress WHERE path=?1)")? {
+        return Ok(false);
+    }
+    if exists(
+        "SELECT EXISTS(SELECT 1 FROM legacy_sources s
+           JOIN text_copies c ON c.id=s.id
+           JOIN text_copies o ON o.offset=c.offset AND o.len=c.len
+             AND o.digest=c.digest AND o.generation<>c.generation
+           WHERE s.path=?1)",
+    )? {
+        return Ok(true);
+    }
+    // Nothing imported by this version yet, so growth still starts over.
+    db.run(
+        "INSERT INTO log_progress VALUES(?1,?2,0,?3)",
+        params![source, generation, hex_digest(&Sha256::new())],
+    )
+    .map_err(describe)?;
+    Ok(false)
+}
+
 fn import_legacy(
     log_dir: &Path,
     db: &mut Connection,
@@ -3069,7 +3171,7 @@ fn import_legacy(
             )
             .optional()
             .map_err(describe)?;
-        if prior.as_deref() == Some(&fingerprint) {
+        if prior.as_deref() == Some(&fingerprint) && !imported_twice(db, &source, &generation)? {
             continue;
         }
         // A log that only grew keeps what was imported from it: hashing the
@@ -3138,13 +3240,15 @@ fn import_legacy(
                     record.id = id.clone();
                     record.legacy = true;
                     record.received_at = None;
-                    record.text_span = Some(LogSpan {
+                    let span = LogSpan {
                         path: source.clone(),
                         generation: generation.clone(),
                         offset,
                         len,
                         digest,
-                    });
+                    };
+                    recognize_line(db, &span, client)?;
+                    record.text_span = Some(span);
                     project(
                         db,
                         &JournalEvent::Upsert {
@@ -4261,6 +4365,9 @@ mod tests {
         close(service);
     }
     fn import(db: &mut Connection, root: &Path) {
+        import_with(db, root, &ArchiveClient::default());
+    }
+    fn import_with(db: &mut Connection, root: &Path, client: &ArchiveClient) {
         let (_tx, rx) = mpsc::sync_channel(4);
         let (reply, _) = mpsc::channel();
         import_legacy(
@@ -4268,7 +4375,7 @@ mod tests {
             db,
             &rx,
             &reply,
-            &ArchiveClient::default(),
+            client,
             &mut None,
             &mut VecDeque::new(),
         )
@@ -4957,6 +5064,93 @@ mod tests {
         synced(&service);
         assert!(journal_bytes(&root).len() > with_account);
         assert_eq!(context_of(&service, &replay)[0].reactions.len(), 1);
+    }
+
+    /// One archived message per line of `body`, as if logged from the file at
+    /// `path` under another file identity, as after restoring a backup.
+    fn logged_under_another_identity(db: &Connection, path: &Path, body: &[u8]) {
+        let mut offset = 0;
+        for (n, line) in body.split_inclusive(|byte| *byte == b'\n').enumerate() {
+            let text = String::from_utf8_lossy(line);
+            let text = text.trim_end().rsplit_once("> ").unwrap().1;
+            let mut saved = record("#a", text, &format!("m{n}"));
+            saved.text_span = Some(LogSpan {
+                path: format!(
+                    "/elsewhere/logs/network/{}",
+                    path.file_name().unwrap().display()
+                ),
+                generation: "unix:1:2:None".into(),
+                offset,
+                len: line.len() as u64,
+                digest: line_digest(line),
+            });
+            offset += line.len() as u64;
+            project(
+                db,
+                &JournalEvent::Upsert {
+                    record: Box::new(saved),
+                },
+            )
+            .unwrap();
+        }
+    }
+    fn redact(db: &Connection, msgid: &str) {
+        project(
+            db,
+            &JournalEvent::Redact {
+                conversation: record("#a", "", "").conversation,
+                msgid: msgid.into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_log_restored_from_a_backup_is_not_imported_a_second_time() {
+        let body = b"[12:00] <alice> plain\n[12:01] <alice> regretted\n";
+        let root = Scratch::new();
+        let path = root.log(body);
+        let mut db = test_db();
+        logged_under_another_identity(&db, &path, body);
+        redact(&db, "m1");
+        let client = ArchiveClient::default();
+        import_with(&mut db, &root.0, &client);
+        let found = all(&mut db);
+        assert_eq!(
+            found.iter().map(|r| r.body.as_str()).collect::<Vec<_>>(),
+            ["plain"],
+            "the restored log's lines are the archived ones"
+        );
+        // Scrollback read from the restored log is filtered by its own identity.
+        let generation = file_generation(&File::open(&path).unwrap()).unwrap();
+        let line = b"[12:01] <alice> regretted\n";
+        let key = super::super::logging::line_record_id(&generation, 22, line);
+        assert!(client.is_line_redacted(&key), "the line shows again");
+        // The same line in another conversation's log is not a copy.
+        fs::write(root.0.join("logs/network/#b.log"), body).unwrap();
+        import(&mut db, &root.0);
+        assert_eq!(all(&mut db).len(), 3);
+    }
+
+    #[test]
+    fn duplicates_of_a_restored_log_already_imported_are_removed() {
+        let body = b"[12:00] <alice> plain\n[12:01] <alice> regretted\n";
+        let root = Scratch::new();
+        let path = root.log(body);
+        let mut db = test_db();
+        import(&mut db, &root.0);
+        // What v0.2.6 left: the log imported in full beside its messages, and
+        // no record of how far.
+        logged_under_another_identity(&db, &path, body);
+        redact(&db, "m1");
+        db.execute("DELETE FROM log_progress", []).unwrap();
+        assert_eq!(all(&mut db).len(), 3);
+        import(&mut db, &root.0);
+        let found = all(&mut db);
+        assert_eq!(
+            found.iter().map(|r| r.body.as_str()).collect::<Vec<_>>(),
+            ["plain"]
+        );
     }
 
     #[test]
