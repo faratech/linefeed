@@ -6928,6 +6928,97 @@ mod tests {
         }
     }
 
+    fn frames(app: &mut App, ctx: &egui::Context, focused: bool, events: Vec<egui::Event>) {
+        let mut events = events;
+        for _ in 0..6 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    focused,
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui),
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    /// A mention in #rust, then enough later lines to push it out of
+    /// scrollback.
+    fn mention_then_overflow(app: &mut App) {
+        app.sessions[0].max_scrollback = 100;
+        feed(app, 0, ":bob!u@h PRIVMSG #rust :me: look at this");
+        for line in 0..150 {
+            feed(app, 0, &format!(":bob!u@h PRIVMSG #rust :line {line}"));
+        }
+        app.process_events();
+    }
+
+    #[test]
+    fn reading_to_the_bottom_clears_activity_that_left_scrollback() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let status = WindowKey::new(app.sessions[0].id, None);
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        let ctx = egui::Context::default();
+        app.user_activate(status);
+        frames(&mut app, &ctx, true, Vec::new());
+        mention_then_overflow(&mut app);
+        assert!(!app.activity.items[0].read);
+
+        app.user_activate(rust);
+        frames(&mut app, &ctx, false, Vec::new());
+        assert!(!app.activity.items[0].read, "nobody is looking");
+
+        frames(&mut app, &ctx, true, Vec::new());
+        assert!(app.activity.items[0].read, "read to the bottom");
+    }
+
+    #[test]
+    fn a_scrolled_up_conversation_keeps_its_activity_unread() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let rust = target_key(&app, app.sessions[0].id, "#rust");
+        for line in 0..80 {
+            feed(&mut app, 0, &format!(":bob!u@h PRIVMSG #rust :old {line}"));
+        }
+        let ctx = egui::Context::default();
+        app.user_activate(rust);
+        frames(&mut app, &ctx, true, Vec::new());
+        let over_rows = egui::pos2(500.0, 350.0);
+        frames(
+            &mut app,
+            &ctx,
+            true,
+            vec![
+                egui::Event::PointerMoved(over_rows),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 10.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        let at_bottom = app
+            .windows
+            .get(&rust)
+            .unwrap()
+            .view
+            .timeline
+            .borrow()
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.at_bottom);
+        assert!(!at_bottom, "the wheel scrolled up");
+        mention_then_overflow(&mut app);
+        frames(&mut app, &ctx, true, Vec::new());
+        assert!(!app.activity.items[0].read);
+    }
+
     #[test]
     fn activating_a_window_brings_it_above_the_ones_covering_it() {
         let (mut app, _rx_a, _rx_b) = two_networks();

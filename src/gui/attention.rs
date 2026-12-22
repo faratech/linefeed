@@ -271,17 +271,31 @@ impl App {
         let Some(channel) = self.sessions[index].conversation_channel(id) else {
             return;
         };
-        if let Some(read) = channel.messages.position(&last_read) {
-            for item in &mut self.activity.items {
-                if !item.read
-                    && item.read_conversation == last_read.conversation
-                    && channel
-                        .messages
-                        .position(&item.reference)
-                        .is_some_and(|index| index <= read)
-                {
-                    item.read = true;
-                }
+        // A focused window at the bottom has seen all of its conversation,
+        // including what has since left scrollback (#437).
+        let caught_up = self.sessions[index].window_focused && {
+            let timeline = window.view.timeline.borrow();
+            !timeline.restore_pending
+                && !timeline.restored_hold
+                && !timeline.hydrating
+                && timeline
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.at_bottom)
+        };
+        let read = channel.messages.position(&last_read);
+        for item in &mut self.activity.items {
+            if !item.read
+                && item.read_conversation == last_read.conversation
+                && (caught_up
+                    || read.is_some_and(|read| {
+                        channel
+                            .messages
+                            .position(&item.reference)
+                            .is_some_and(|index| index <= read)
+                    }))
+            {
+                item.read = true;
             }
         }
     }
