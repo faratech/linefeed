@@ -3547,6 +3547,8 @@ impl Session {
         self.show_channel_info = false;
         self.server_messages.clear();
         self.server_unread = 0;
+        // The connection editor offers these for the current bouncer (#443).
+        self.bouncer_networks.clear();
         self.selected_user = None;
         self.pending_invites.clear();
         self.pending_channel_keys.clear();

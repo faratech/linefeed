@@ -370,3 +370,16 @@ fn renaming_during_a_names_reply_keeps_the_new_nick() {
     feed(&mut app, ":srv 366 me #room :End of /NAMES list");
     assert_eq!(members(&app, id), ["alicia", "me"]);
 }
+
+#[test]
+fn switching_endpoint_forgets_the_old_bouncers_networks() {
+    let (mut app, _rx) = session();
+    let config = app.session_from_form().unwrap();
+    app.activate_session(config);
+    app.bouncer_networks
+        .insert("42".into(), bouncer::BouncerNetwork::default());
+    app.server_host = "znc.example".into();
+    let config = app.session_from_form().unwrap();
+    app.activate_session(config);
+    assert!(app.bouncer_networks.is_empty());
+}
