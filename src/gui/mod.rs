@@ -2944,6 +2944,10 @@ impl Session {
             IrcCommand::Setname(realname) => {
                 format!("{sender} changed their realname to {realname}")
             }
+            // An invitation in history is not one to act on again (#449).
+            IrcCommand::Invite(target, channel) => {
+                format!("{sender} invited {target} to {channel}")
+            }
             IrcCommand::Redact(target, _, reason) => format!(
                 "A message in {target} was redacted{}",
                 reason
@@ -5273,6 +5277,15 @@ impl Session {
         let history_batch = msg
             .get_batch()
             .and_then(|batch_id| self.containing_history_batch(&batch_id));
+        if history_batch.is_some()
+            && matches!(msg.command, IrcCommand::Invite(..))
+            && msg.prefix.is_some()
+            && msg
+                .get_sender_nick()
+                .is_some_and(|sender| self.is_ignored(&sender, msg.prefix.as_deref()))
+        {
+            return;
+        }
         if let Some(batch_id) = history_batch.as_deref()
             && let Some(event) = self.history_event_message(&msg)
         {

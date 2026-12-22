@@ -210,3 +210,31 @@ fn a_replayed_redaction_from_an_ignored_sender_still_removes_the_message() {
     }
     assert!(!holds(&app, id, "hunter2"));
 }
+
+#[test]
+fn a_replayed_invite_is_history_not_a_new_invitation() {
+    let (mut app, _rx) = session();
+    let id = tab(&mut app, "#room");
+    app.ignore_list = vec!["spammer".into()];
+    app.update_cached_lowercase();
+    app.events.clear();
+    for line in [
+        ":srv BATCH +r chathistory #room",
+        "@batch=r;msgid=i1 :bob!u@h INVITE me #secret",
+        "@batch=r;msgid=i2 :bob!u@h INVITE carol #room",
+        "@batch=r;msgid=i3 :spammer!u@h INVITE me #spam",
+        ":srv BATCH -r",
+    ] {
+        feed(&mut app, line);
+    }
+    assert!(app.pending_invites.is_empty(), "{:?}", app.pending_invites);
+    assert!(app.server_messages.is_empty());
+    assert!(
+        !app.events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Notify { .. }))
+    );
+    assert!(holds(&app, id, "bob invited me to #secret"));
+    assert!(holds(&app, id, "bob invited carol to #room"));
+    assert!(!holds(&app, id, "#spam"));
+}
