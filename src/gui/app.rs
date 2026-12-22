@@ -653,6 +653,20 @@ impl App {
         self.save_settings();
     }
 
+    /// Handle the sessions' queued settings saves now, ahead of their other
+    /// events: those can wait for the next tick.
+    fn adopt_session_config(&mut self) {
+        for index in 0..self.sessions.len() {
+            let events = &mut self.sessions[index].events;
+            let queued = events.len();
+            events.retain(|event| !matches!(event, SessionEvent::SaveConfig));
+            if events.len() != queued {
+                self.sessions[index].export_config(&mut self.settings);
+                self.save_settings();
+            }
+        }
+    }
+
     /// Save the canonical settings and mirror them into every session. The
     /// canonical settings only ever hold a validated connect form (see
     /// `save_settings_from`), so this never persists scratch edits (#316).
@@ -2084,9 +2098,17 @@ impl App {
         self.show_history_windows(ctx);
         self.show_uploads(ctx);
         if self.show_settings {
+            // A command typed this frame (/ignore) has only queued its save.
+            // Adopt it first, or the sessions are handed the old values (#445).
+            self.adopt_session_config();
+            let before = serde_json::to_value(&self.settings).ok();
             self.show_settings_window(ctx);
-            // Live global edits still apply to every session.
-            self.push_config();
+            // Live global edits still apply to every session. Without one,
+            // leave alone what a session is still editing, like the Channel
+            // List's minimum, saved when that window closes.
+            if before != serde_json::to_value(&self.settings).ok() {
+                self.push_config();
+            }
         }
         if let Some(conn) = self.confirm_disconnect {
             self.show_confirm_disconnect(ctx, conn);
@@ -7033,6 +7055,36 @@ mod tests {
 
         app.request_close(status);
         assert!(!app.windows.get(&status).unwrap().detached);
+    }
+
+    #[test]
+    fn an_open_settings_window_keeps_what_commands_changed() {
+        let (mut app, _rx_a, _rx_b) = two_networks();
+        let ctx = egui::Context::default();
+        app.open_settings(app.sessions[0].id);
+        // Settings hosted in a detached window: the command is typed and the
+        // dialog drawn before the session's events are processed.
+        for (index, nick) in [(0, "mallory"), (1, "trudy")] {
+            app.sessions[index].process_command(&format!("/ignore {nick}"));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                app.show_global_dialogs(ui.ctx())
+            });
+            output.textures_delta.clear();
+            app.process_events();
+        }
+        assert_eq!(app.settings.ignore_list, ["mallory", "trudy"]);
+        for session in &app.sessions {
+            assert_eq!(session.ignore_list, ["mallory", "trudy"]);
+        }
+
+        // The Channel List saves its minimum when it closes; an idle Settings
+        // window must not put it back while it is being edited.
+        app.sessions[1].list_min_users = 25;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            app.show_global_dialogs(ui.ctx())
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.sessions[1].list_min_users, 25);
     }
 
     #[test]
