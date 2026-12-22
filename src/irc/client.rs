@@ -799,6 +799,19 @@ fn sts_policy_target(value: &str, current_port: u16) -> Option<(u16, u64)> {
     duration.map(|duration| (advertised_port.unwrap_or(current_port), duration))
 }
 
+/// Apply a stored STS policy to the profile about to connect. The policy
+/// port is where an insecure connection is upgraded to; a profile that already
+/// uses TLS may name another service on the same host (a bouncer, say), and
+/// keeps its port so its credentials go where it said (#429). Either way the
+/// certificate must be valid.
+fn apply_sts_policy(config: &mut ServerConfig, policy_port: u16) {
+    if !config.use_tls {
+        config.port = policy_port;
+    }
+    config.use_tls = true;
+    config.accept_invalid_certs = false;
+}
+
 /// A plaintext connection's own CAP LS advertised STS. The IRCv3 STS rules
 /// require dropping that connection and reconnecting securely before
 /// anything else is sent, SASL credentials included (#403).
@@ -1372,9 +1385,7 @@ impl IrcClient {
         // STS parsing and probing have focused unit coverage below.
         if !cfg!(test) {
             if let Some(policy) = active_sts_policy(&self.config.host) {
-                self.config.use_tls = true;
-                self.config.accept_invalid_certs = false;
-                self.config.port = policy.port;
+                apply_sts_policy(&mut self.config, policy.port);
             } else if !self.config.use_tls
                 && let Some(port) = Self::probe_sts_upgrade(
                     &self.config.host,
@@ -3390,6 +3401,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
         }
+    }
+
+    /// STS only governs upgrading insecure connections: a TLS profile for
+    /// another service on the same host (a bouncer, say) must keep its port,
+    /// or its credentials go to the ircd instead (#429).
+    #[test]
+    fn a_stored_sts_policy_redirects_only_a_plaintext_profile() {
+        let mut bouncer = ServerConfig {
+            port: 6501,
+            use_tls: true,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut bouncer, 6697);
+        assert_eq!(bouncer.port, 6501);
+        assert!(bouncer.use_tls);
+        assert!(!bouncer.accept_invalid_certs);
+
+        let mut plain = ServerConfig {
+            port: 6667,
+            use_tls: false,
+            accept_invalid_certs: true,
+            ..ServerConfig::default()
+        };
+        apply_sts_policy(&mut plain, 6697);
+        assert_eq!(plain.port, 6697);
+        assert!(plain.use_tls);
+        assert!(!plain.accept_invalid_certs);
     }
 
     #[test]
