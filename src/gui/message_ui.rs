@@ -903,6 +903,10 @@ impl Session {
         }
     }
     pub(crate) fn apply_pending_reactions(&mut self, target: &str, id: &str) {
+        // Every row of a history page asks; almost always nothing waits.
+        if self.message_ui.pending_reactions.is_empty() {
+            return;
+        }
         if let Some(events) = self
             .message_ui
             .pending_reactions

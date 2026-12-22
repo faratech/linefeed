@@ -9101,6 +9101,21 @@ impl Session {
         self.tab_completion = None;
     }
 
+    /// Where `reference`'s row is now. Channel and query history is indexed;
+    /// the status buffer is short enough to search.
+    fn row_position(
+        msgs: &VecDeque<ChatMessage>,
+        history: Option<&scrollback::Scrollback>,
+        reference: &identity::MessageRef,
+    ) -> Option<usize> {
+        match history {
+            Some(history) => history.position(reference),
+            None => msgs
+                .iter()
+                .position(|msg| message_ref_names(reference, msg)),
+        }
+    }
+
     /// Keep the "Unread messages" marker above messages that were unread
     /// when this window came to show them, and retire it afterwards. It marks
     /// the first unread message when there is no marker yet, and it goes once
@@ -9169,11 +9184,13 @@ impl Session {
     /// the scrollbar range, and stick-to-bottom exact.
     pub fn draw_scrollback(&self, ui: &mut egui::Ui, available_height: f32) -> ScrollbackStats {
         let messages = if let Some(channel_name) = self.current_target_name() {
-            self.conversations.get(channel_name).map(|c| &*c.messages)
+            self.conversations
+                .get(channel_name)
+                .map(|c| (&*c.messages, Some(&c.messages)))
         } else {
-            Some(&self.server_messages)
+            Some((&self.server_messages, None))
         };
-        let Some(msgs) = messages else {
+        let Some((msgs, history)) = messages else {
             return ScrollbackStats {
                 drawn: 0,
                 measured: 0,
@@ -9267,10 +9284,7 @@ impl Session {
                         .borrow()
                         .entry_read_boundary
                         .as_ref()
-                        .and_then(|reference| {
-                            msgs.iter()
-                                .position(|msg| message_ref_names(reference, msg))
-                        })
+                        .and_then(|reference| Self::row_position(msgs, history, reference))
                         .map(|read| read + 1)
                         .filter(|first_unread| *first_unread < msgs.len())
                 };
