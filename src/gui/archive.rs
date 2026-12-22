@@ -4199,7 +4199,7 @@ mod tests {
         let progress = QueryProgress::new(&mut db, &client, Some(0)).unwrap();
         let error=progress.0.query_row("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000000) SELECT sum(n) FROM numbers",[],|r|r.get::<_,i64>(0)).unwrap_err();
         assert_eq!(
-            error.sqlite_error().unwrap().extended_code,
+            error.sqlite_error().unwrap().extended_code.get(),
             rusqlite::ffi::SQLITE_INTERRUPT
         );
     }
