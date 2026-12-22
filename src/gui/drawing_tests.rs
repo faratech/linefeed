@@ -299,3 +299,144 @@ fn holding_the_position_does_not_swallow_scrolling() {
         "scrolled {moved} of the 120 points asked for"
     );
 }
+
+/// Where each piece of text was painted in a frame.
+fn painted(
+    app: &mut Session,
+    ctx: &egui::Context,
+    width: f32,
+    events: Vec<egui::Event>,
+    draw: fn(&mut Session, &mut egui::Ui),
+) -> Vec<(String, egui::Rect)> {
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| draw(app, ui));
+        },
+    );
+    let mut found = Vec::new();
+    fn texts(shape: &egui::Shape, found: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
+            egui::Shape::Text(text) => found.push((
+                text.galley.text().to_string(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        let mut inside = Vec::new();
+        texts(&clipped.shape, &mut inside);
+        // Rows being measured are laid out far below what is clipped to.
+        found.extend(
+            inside
+                .into_iter()
+                .filter(|(_, rect)| clipped.clip_rect.intersects(*rect)),
+        );
+    }
+    let mut output = output;
+    output.textures_delta.clear();
+    found
+}
+
+#[allow(dead_code)]
+fn button(position: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos: position,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[allow(dead_code)]
+/// Click at `position` and return what is on screen afterwards.
+fn click(
+    app: &mut Session,
+    ctx: &egui::Context,
+    width: f32,
+    position: egui::Pos2,
+    which: egui::PointerButton,
+    draw: fn(&mut Session, &mut egui::Ui),
+) -> Vec<(String, egui::Rect)> {
+    painted(
+        app,
+        ctx,
+        width,
+        vec![egui::Event::PointerMoved(position)],
+        draw,
+    );
+    painted(app, ctx, width, vec![button(position, which, true)], draw);
+    painted(app, ctx, width, vec![button(position, which, false)], draw);
+    painted(app, ctx, width, Vec::new(), draw)
+}
+
+fn scrollback(app: &mut Session, ui: &mut egui::Ui) {
+    app.draw_scrollback(ui, 550.0);
+}
+
+#[allow(dead_code)]
+fn rect_of(shown: &[(String, egui::Rect)], text: &str) -> egui::Rect {
+    shown
+        .iter()
+        .find(|(shown, _)| shown.contains(text))
+        .unwrap_or_else(|| panic!("{text:?} is not on screen: {shown:?}"))
+        .1
+}
+
+fn marker(shown: &[(String, egui::Rect)]) -> Option<egui::Rect> {
+    shown
+        .iter()
+        .find(|(text, _)| text == "New messages")
+        .map(|(_, rect)| *rect)
+}
+
+#[test]
+fn the_new_messages_marker_survives_losing_the_last_read_row() {
+    let unread = || {
+        let mut app = session();
+        open(
+            &mut app,
+            (0..10)
+                .map(|i| said("alice", &format!("line {i}")))
+                .collect(),
+        );
+        channel(&mut app).unread = 3;
+        for row in channel(&mut app).messages.delivery_rows_mut() {
+            row.counts_unread = true;
+        }
+        let ctx = egui::Context::default();
+        let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+        let at = marker(&shown).expect("three rows are unread");
+        assert!(at.top() > rect_of(&shown, "line 6").top());
+        assert!(at.top() < rect_of(&shown, "line 7").top());
+        (app, ctx)
+    };
+
+    // Trimmed along with everything before it: all that is left is unread.
+    let (mut app, ctx) = unread();
+    for _ in 0..7 {
+        channel(&mut app).messages.pop_front();
+    }
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+    let at = marker(&shown).expect("the marker went with the row it hung from");
+    assert!(at.top() < rect_of(&shown, "line 7").top());
+
+    // Gone from among its neighbours, as a redacted row is.
+    let (mut app, ctx) = unread();
+    let mut rows = channel(&mut app).messages.take_rows();
+    rows.remove(6);
+    channel(&mut app).messages = rows.into();
+    let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+    let at = marker(&shown).expect("the marker went with the row it hung from");
+    assert!(at.top() > rect_of(&shown, "line 5").top());
+    assert!(at.top() < rect_of(&shown, "line 7").top());
+}

@@ -9123,7 +9123,12 @@ impl Session {
     /// newer message arrived while the newest ones are on screen). Messages
     /// read as they arrive therefore never get one, and a new absence marks
     /// its own messages rather than keeping the old position.
-    fn settle_read_boundary(&self, msgs: &VecDeque<ChatMessage>, first_unread: Option<usize>) {
+    fn settle_read_boundary(
+        &self,
+        msgs: &VecDeque<ChatMessage>,
+        history: Option<&scrollback::Scrollback>,
+        first_unread: Option<usize>,
+    ) {
         let Some(newest) = msgs.back() else {
             return;
         };
@@ -9133,6 +9138,19 @@ impl Session {
                 .anchor
                 .as_ref()
                 .is_none_or(|anchor| anchor.at_bottom);
+            // A redacted or trimmed row takes the marker's place with it;
+            // find it again from the unread rows (#447). Not while history
+            // is still on its way, when the row may yet appear.
+            if !timeline.hydrating
+                && !timeline.restore_pending
+                && timeline
+                    .entry_read_boundary
+                    .as_ref()
+                    .is_some_and(|read| Self::row_position(msgs, history, read).is_none())
+            {
+                timeline.entry_read_boundary = None;
+                timeline.caught_up_tail = None;
+            }
             if timeline.entry_read_boundary.is_some() {
                 let caught_up = timeline
                     .last_read
@@ -9201,7 +9219,7 @@ impl Session {
             .current_target_name()
             .and_then(|target| self.conversations.get(target))
             .and_then(Channel::first_unread_index);
-        self.settle_read_boundary(msgs, first_unread);
+        self.settle_read_boundary(msgs, history, first_unread);
         let unread_from_start =
             first_unread == Some(0) && self.timeline.borrow().entry_read_boundary.is_none();
         let my_nick = self.my_nick.clone();
