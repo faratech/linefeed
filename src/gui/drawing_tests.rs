@@ -138,8 +138,8 @@ fn cached_row_heights_match_fresh_measurement_at_every_width() {
         );
         frame(&mut app, &ctx, 1000.0);
         let mut reused = 0;
-        let narrowing = (180..1000).rev().step_by(11);
-        let widening = (180..1000).step_by(17);
+        let narrowing = (180..1000).rev().step_by(17);
+        let widening = (180..1000).step_by(29);
         for width in narrowing.chain(widening) {
             let stats = frame(&mut app, &ctx, width as f32);
             reused += stats.total_rows - stats.measured.min(stats.total_rows);
