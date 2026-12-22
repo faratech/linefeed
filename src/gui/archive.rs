@@ -1299,15 +1299,34 @@ fn save_journal_manifest(db: &Connection, sources: &[(String, String)]) -> Resul
     .map_err(|e| e.to_string())
 }
 
-fn clear_projection(db: &Connection) -> Result<(), String> {
-    db.execute_batch(
+/// Empty the projection before a rebuild. Dropping the search table costs next
+/// to nothing, where deleting its rows one secure delete at a time took
+/// minutes (#457).
+fn reset_projection(db: &Connection) -> Result<(), String> {
+    db.execute_batch(&format!(
         "BEGIN IMMEDIATE;
-        DELETE FROM record_search; DELETE FROM records; DELETE FROM tombstones;
+        DROP TABLE IF EXISTS record_search;
+        DELETE FROM records; DELETE FROM tombstones;
         DELETE FROM reactions; DELETE FROM redirects; DELETE FROM sources;
         DELETE FROM legacy_sources; DELETE FROM text_copies; DELETE FROM journal_manifest;
-        COMMIT;",
-    )
-    .map_err(|e| e.to_string())
+        {SEARCH_TABLE}
+        INSERT INTO record_search(record_search, rank) VALUES('secure-delete', 1);
+        COMMIT;"
+    ))
+    .map_err(|e| e.to_string())?;
+    // The write-ahead log may still hold the pages just dropped.
+    let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    Ok(())
+}
+
+/// The digest `replay_journal` would report for this file, without projecting it.
+fn hash_journal(path: &Path) -> Result<String, String> {
+    let mut reader = DigestReader {
+        file: File::open(path).map_err(|e| e.to_string())?,
+        digest: Sha256::new(),
+    };
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| e.to_string())?;
+    Ok(hex_digest(&reader.digest))
 }
 
 struct DigestReader {
@@ -1453,14 +1472,11 @@ fn replay_journal(path: &Path, db: &Connection, client: &ArchiveClient) -> Resul
         warn();
     }
     commit(db)?;
-    Ok(reader
-        .into_inner()
-        .digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex_digest(&reader.into_inner().digest))
 }
+
+const SEARCH_TABLE: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS record_search \
+    USING fts5(body_fold,sender_fold,tokenize='trigram');";
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_secs(2))?;
@@ -1472,13 +1488,13 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
           DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS reactions; DROP TABLE IF EXISTS redirects;
           DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS legacy_sources; DROP TABLE IF EXISTS text_copies; DROP TABLE IF EXISTS journal_manifest;")?;
     }
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
+    db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,
           conversation TEXT NOT NULL, network TEXT NOT NULL, target TEXT NOT NULL, sender_fold TEXT NOT NULL,
           body_fold TEXT NOT NULL, occurred INTEGER, msgid TEXT, data TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS conversation_order ON records(conversation,occurred);
         CREATE UNIQUE INDEX IF NOT EXISTS server_identity ON records(conversation,msgid) WHERE msgid IS NOT NULL;
-        CREATE VIRTUAL TABLE IF NOT EXISTS record_search USING fts5(body_fold,sender_fold,tokenize='trigram');
+        {SEARCH_TABLE}
         CREATE TABLE IF NOT EXISTS tombstones(conversation TEXT NOT NULL,msgid TEXT NOT NULL,PRIMARY KEY(conversation,msgid));
         CREATE TABLE IF NOT EXISTS reactions(conversation TEXT NOT NULL,msgid TEXT NOT NULL,actor TEXT NOT NULL,emoji TEXT NOT NULL,present INTEGER NOT NULL DEFAULT 1,
           PRIMARY KEY(conversation,msgid,actor,emoji));
@@ -1491,7 +1507,7 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
         -- Merges and purges look both tables up by these columns, once or more per row (#458).
         CREATE INDEX IF NOT EXISTS copy_record ON text_copies(id);
         CREATE INDEX IF NOT EXISTS redirect_survivor ON redirects(survivor);
-        PRAGMA user_version=2;")?;
+        PRAGMA user_version=2;"))?;
     // An FTS5 delete appends a tombstone and leaves the deleted terms in the
     // segment b-tree until a merge; PRAGMA secure_delete does not reach them,
     // so a redacted body could be rebuilt from its trigrams. Turn on FTS5's
@@ -2455,25 +2471,25 @@ fn run_archive(
             .map_err(|e| e.to_string())?;
         let mut sources = Vec::new();
         for path in &journals {
-            let digest = replay_journal(path, &db, client)?;
             sources.push((
                 path.file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                digest,
+                hash_journal(path)?,
             ));
         }
+        // The manifest is saved only once everything in these files has been
+        // projected, so a match means there is nothing to replay (#457). A
+        // journal that changed, appeared or disappeared rebuilds from scratch:
+        // replaying over old rows cannot remove the ones no journal holds.
         if previous_manifest.as_deref() != Some(journal_manifest(&sources)?.as_str()) {
-            // Replaying changes alone cannot remove rows absent from a deleted,
-            // truncated or restored journal. Rebuild only when the actual source
-            // content/order differs, retaining the normal legacy-import cache.
-            clear_projection(&db)?;
+            reset_projection(&db)?;
             for path in &journals {
                 replay_journal(path, &db, client)?;
             }
+            save_journal_manifest(&db, &sources)?;
         }
-        save_journal_manifest(&db, &sources)?;
         note_all_redacted_lines(&db, client)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2495,6 +2511,11 @@ fn run_archive(
             digest: Sha256::new(),
             previous: sources,
         });
+        // The new journal is part of the sources from now on: record it while it
+        // is empty, or a launch that writes nothing would look changed.
+        if let Some(file) = journal.as_mut() {
+            file.sync(&db)?;
+        }
         // A successful flush barrier must also survive loss of the new journal's directory entry.
         #[cfg(unix)]
         {
@@ -3870,6 +3891,91 @@ mod tests {
         };
         assert_eq!(found(&mut db, "edited"), 1);
         assert_eq!(found(&mut db, "unchanged"), 0);
+    }
+
+    /// A change made behind the archive's back, visible only while the
+    /// projection has not been rebuilt or replayed over.
+    fn mark_index(root: &Scratch) {
+        let db = Connection::open(root.0.join("archive").join("index.sqlite3")).unwrap();
+        db.execute("UPDATE records SET sender_fold='only-in-the-index'", [])
+            .unwrap();
+    }
+    fn marked(service: &ArchiveService) -> usize {
+        page(
+            service,
+            SearchQuery {
+                sender: "only-in-the-index".into(),
+                ..Default::default()
+            },
+        )
+        .0
+        .len()
+    }
+    fn close(mut service: ArchiveService) {
+        synced(&service);
+        service.client.stop.store(true, Ordering::SeqCst);
+        service.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn unchanged_journals_are_not_replayed_at_the_next_launch() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        assert!(service.client.upsert(record("#a", "kept", "one")));
+        close(service);
+        mark_index(&root);
+        for _ in 0..2 {
+            let service = ArchiveService::open(&root.0);
+            synced(&service);
+            assert_eq!(marked(&service), 1, "the journals were replayed again");
+            close(service);
+        }
+    }
+
+    #[test]
+    fn a_journal_that_changed_rebuilds_the_index_once() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        assert!(service.client.upsert(record("#a", "flushed", "one")));
+        close(service);
+        mark_index(&root);
+        let journal = journal_files(&root)
+            .into_iter()
+            .max_by_key(|path| fs::metadata(path).unwrap().len())
+            .unwrap();
+        let mut extra =
+            serde_json::to_vec(&upsert(&record("#a", "after the last flush", "two"))).unwrap();
+        extra.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(journal)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+        let service = ArchiveService::open(&root.0);
+        synced(&service);
+        assert_eq!(marked(&service), 0);
+        assert_eq!(service.client.status().records, 2);
+        let db = Connection::open(root.0.join("archive").join("index.sqlite3")).unwrap();
+        let secure: i64 = db
+            .query_row(
+                "SELECT v FROM record_search_config WHERE k='secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            secure, 1,
+            "the recreated search table must keep secure delete"
+        );
+        let found = page(
+            &service,
+            SearchQuery {
+                text: "flush".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(found.0.len(), 2);
     }
 
     #[test]
