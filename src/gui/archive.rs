@@ -434,13 +434,14 @@ impl ArchiveService {
         client.status.lock().unwrap().indexing = true;
         let worker_client = client.clone();
         let worker = std::thread::spawn(move || {
-            if let Err(error) = run_archive(root, &rx, &reply_tx, &worker_client) {
+            let mut deferred = VecDeque::new();
+            if let Err(error) = run_archive(root, &rx, &reply_tx, &worker_client, &mut deferred) {
                 worker_client.available.store(false, Ordering::Release);
                 let mut status = worker_client.status.lock().unwrap();
                 status.error = Some(format!("History archive: {error}"));
                 status.indexing = false;
                 drop(status);
-                for task in rx.try_iter() {
+                for task in deferred.into_iter().chain(rx.try_iter()) {
                     match task {
                         Task::Restore(token, ..) => {
                             let _ = reply_tx.send(ArchiveReply::RestoredError {
@@ -1260,6 +1261,19 @@ fn scrub_journal_file(path: &Path, targets: &ScrubTargets) -> Result<Option<Sha2
 #[cfg(test)]
 static OBSTRUCTED_SCRUBS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Archive directories whose startup indexing is held back, so tests can act
+/// while it is still running.
+#[cfg(test)]
+static STALLED_INDEXING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+fn indexing_stalled(dir: &Path) -> bool {
+    STALLED_INDEXING
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|stalled| stalled == dir)
+}
+
 /// A temporary copy untouched this long belongs to a rewrite that died: no
 /// live rewrite takes an hour, and another instance's may still be running.
 const STALE_SCRUB_AGE: Duration = Duration::from_secs(60 * 60);
@@ -1319,14 +1333,25 @@ fn reset_projection(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// The digest `replay_journal` would report for this file, without projecting it.
-fn hash_journal(path: &Path) -> Result<String, String> {
-    let mut reader = DigestReader {
-        file: File::open(path).map_err(|e| e.to_string())?,
-        digest: Sha256::new(),
-    };
-    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| e.to_string())?;
-    Ok(hex_digest(&reader.digest))
+/// The digest `replay_journal` would report for this file, without projecting
+/// it. Returns `None` when `tick` asks to stop.
+fn hash_journal(
+    path: &Path,
+    tick: &mut dyn FnMut() -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; JOURNAL_CHUNK_BYTES];
+    loop {
+        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Ok(Some(hex_digest(&digest)));
+        }
+        digest.update(&buffer[..read]);
+        if !tick()? {
+            return Ok(None);
+        }
+    }
 }
 
 struct DigestReader {
@@ -1341,7 +1366,12 @@ impl Read for DigestReader {
     }
 }
 
-fn replay_journal(path: &Path, db: &Connection, client: &ArchiveClient) -> Result<String, String> {
+fn replay_journal(
+    path: &Path,
+    db: &Connection,
+    client: &ArchiveClient,
+    tick: &mut dyn FnMut() -> Result<bool, String>,
+) -> Result<Option<String>, String> {
     struct Assembly {
         id: String,
         parts: usize,
@@ -1370,11 +1400,17 @@ fn replay_journal(path: &Path, db: &Connection, client: &ArchiveClient) -> Resul
             Some("An incomplete or invalid history journal record was skipped".into());
     };
     begin(db)?;
+    let mut lines = 0usize;
     // The larger legacy-line bound reads pre-framing journals produced by
     // earlier builds, while all new large records use small checked frames.
     while let Some((bytes, _, oversized)) =
         bounded_line_limit(&mut reader, MAX_JOURNAL_RECORD).map_err(|e| e.to_string())?
     {
+        lines += 1;
+        if lines.is_multiple_of(INTAKE_EVERY) && !tick()? {
+            commit(db)?;
+            return Ok(None);
+        }
         if oversized {
             assembly = None;
             warn();
@@ -1472,7 +1508,7 @@ fn replay_journal(path: &Path, db: &Connection, client: &ArchiveClient) -> Resul
         warn();
     }
     commit(db)?;
-    Ok(hex_digest(&reader.into_inner().digest))
+    Ok(Some(hex_digest(&reader.into_inner().digest)))
 }
 
 const SEARCH_TABLE: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS record_search \
@@ -2425,43 +2461,125 @@ fn open_projection(root: Option<&Path>) -> Result<Connection, String> {
     unreachable!()
 }
 
-fn run_archive(
-    root: Option<PathBuf>,
-    rx: &mpsc::Receiver<Task>,
-    replies: &mpsc::Sender<ArchiveReply>,
-    client: &ArchiveClient,
-) -> Result<(), String> {
-    let mut db = open_projection(root.as_deref())?;
-    let mut journal = None;
-    let mut deferred = VecDeque::new();
-    if let Some(root) = &root {
-        let dir = root.join("archive");
-        remove_stale_scrub_files(&dir);
-        let mut journals: Vec<_> = fs::read_dir(&dir)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-            .collect();
-        // v1 journal names were random. Creation time preserves session order;
-        // all new names carry time, with metadata as compatibility fallback.
-        journals.sort_by_key(|path| {
-            let metadata = fs::metadata(path).ok();
-            let stamp = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.split_once('-'))
-                .and_then(|(s, _)| s.parse::<u128>().ok())
-                .or_else(|| {
-                    metadata
-                        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                })
-                .unwrap_or_default();
-            (stamp, path.clone())
-        });
-        let previous_manifest: Option<String> = db
+/// Journal lines replayed between looks at the queue while indexing.
+const INTAKE_EVERY: usize = 128;
+
+/// What arrives while the journals are being indexed. Messages and redactions
+/// go straight into this session's journal, so that quitting before the index
+/// is ready loses none of them; they are projected once the older journals
+/// are. Searches, restores and barriers wait (#427).
+struct Intake<'a> {
+    rx: &'a mpsc::Receiver<Task>,
+    client: &'a ArchiveClient,
+    journal: ArchiveJournal,
+    /// Journaled, not yet projected.
+    backlog: VecDeque<JournalEvent>,
+    /// To erase from the journals once they are projected.
+    redactions: Vec<(ConversationKey, String)>,
+    appended: bool,
+    deferred: &'a mut VecDeque<Task>,
+}
+impl Intake<'_> {
+    /// Returns false once the app is quitting.
+    fn drain(&mut self) -> Result<bool, String> {
+        // Read first: whatever was sent before the request to stop is taken.
+        let quitting = self.client.stop.load(Ordering::SeqCst);
+        let mut durable = false;
+        let pending = std::mem::take(&mut *self.client.pending_redactions.lock().unwrap());
+        for (conversation, msgid) in pending {
+            self.redactions.push((conversation.clone(), msgid.clone()));
+            self.keep(JournalEvent::Redact {
+                conversation,
+                msgid,
+            })?;
+            durable = true;
+        }
+        while let Ok(task) = self.rx.try_recv() {
+            match task {
+                Task::ApplyRedactions => {}
+                Task::Event(mut event) => {
+                    // The index cannot be asked yet, but redactions made in
+                    // this session are known.
+                    if let JournalEvent::Upsert { record } = &mut event
+                        && self.client.is_redacted(&record.reference())
+                    {
+                        record.body.clear();
+                        record.redacted = true;
+                    }
+                    self.keep(event)?;
+                }
+                task => {
+                    durable |= matches!(task, Task::Flush(_));
+                    self.deferred.push_back(task);
+                }
+            }
+        }
+        if durable && let Some(file) = &self.journal.file {
+            file.sync_data().map_err(|e| e.to_string())?;
+        }
+        Ok(!quitting)
+    }
+
+    fn keep(&mut self, event: JournalEvent) -> Result<(), String> {
+        match self.journal.append(&event) {
+            Ok(()) => {
+                self.appended = true;
+                self.backlog.push_back(event);
+            }
+            Err(JournalWriteError::TooLarge) => {
+                self.client.status.lock().unwrap().error = Some(JOURNAL_RECORD_TOO_LARGE.into());
+            }
+            Err(error) => return Err(error.message()),
+        }
+        Ok(())
+    }
+
+    /// Run one long step on another thread and keep the queue moving meanwhile.
+    fn while_draining<T: Send>(
+        &mut self,
+        step: impl FnOnce() -> Result<T, String> + Send,
+    ) -> Result<T, String> {
+        std::thread::scope(|scope| {
+            let step = scope.spawn(step);
+            let mut failure = None;
+            while !step.is_finished() {
+                if let Err(error) = self.drain() {
+                    failure.get_or_insert(error);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let value = step
+                .join()
+                .map_err(|_| "indexing stopped unexpectedly".to_string())??;
+            failure.map_or(Ok(value), Err)
+        })
+    }
+
+    /// Bring the index up to date with `journals`, then with what arrived in
+    /// the meantime. Returns `None` if the app quit first.
+    fn index(&mut self, root: &Path, journals: &[PathBuf]) -> Result<Option<Connection>, String> {
+        #[cfg(test)]
+        while indexing_stalled(&self.journal.dir) {
+            if !self.drain()? {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut sources = Vec::new();
+        for path in journals {
+            let Some(digest) = hash_journal(path, &mut || self.drain())? else {
+                return Ok(None);
+            };
+            sources.push((
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                digest,
+            ));
+        }
+        let mut db = self.while_draining(|| open_projection(Some(root)))?;
+        let previous: Option<String> = db
             .query_row(
                 "SELECT digest FROM journal_manifest WHERE id=1",
                 [],
@@ -2469,75 +2587,202 @@ fn run_archive(
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let mut sources = Vec::new();
-        for path in &journals {
-            sources.push((
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                hash_journal(path)?,
-            ));
-        }
         // The manifest is saved only once everything in these files has been
         // projected, so a match means there is nothing to replay (#457). A
         // journal that changed, appeared or disappeared rebuilds from scratch:
         // replaying over old rows cannot remove the ones no journal holds.
-        if previous_manifest.as_deref() != Some(journal_manifest(&sources)?.as_str()) {
-            reset_projection(&db)?;
-            for path in &journals {
-                replay_journal(path, &db, client)?;
+        if previous.as_deref() != Some(journal_manifest(&sources)?.as_str()) {
+            let projection = &mut db;
+            self.while_draining(move || reset_projection(projection))?;
+            let client = self.client;
+            for path in journals {
+                if replay_journal(path, &db, client, &mut || self.drain())?.is_none() {
+                    return Ok(None);
+                }
             }
-            save_journal_manifest(&db, &sources)?;
         }
-        note_all_redacted_lines(&db, client)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let name = format!("{stamp:020}-{}.jsonl", new_record_id());
-        let path = dir.join(&name);
-        let mut options = OpenOptions::new();
-        options.create_new(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        // Recorded while this session's journal counts as empty: a launch that
+        // writes nothing must not look changed, and one that writes must.
+        self.journal.previous = sources.clone();
+        sources.push((self.journal.name.clone(), hex_digest(&Sha256::new())));
+        save_journal_manifest(&db, &sources)?;
+        note_all_redacted_lines(&db, self.client)?;
+
+        // Ids journaled with a body that the index says is redacted.
+        let mut stale = Vec::new();
+        let mut projected = 0;
+        begin(&db)?;
+        while let Some(mut event) = self.backlog.pop_front() {
+            let body = |event: &JournalEvent| match event {
+                JournalEvent::Upsert { record } if !record.body.is_empty() => {
+                    Some(record.id.clone())
+                }
+                _ => None,
+            };
+            let held = body(&event);
+            withhold_redacted_body(&db, &mut event)?;
+            if body(&event).is_none() {
+                stale.extend(held);
+            }
+            project_noting(&db, &event, self.client)?;
+            projected += 1;
+            if projected % INTAKE_EVERY == 0 {
+                commit(&db)?;
+                if !self.drain()? {
+                    return Ok(None);
+                }
+                begin(&db)?;
+            }
         }
-        journal = Some(ArchiveJournal {
-            file: Some(options.open(path).map_err(|e| e.to_string())?),
-            dir: dir.clone(),
-            name,
-            digest: Sha256::new(),
-            previous: sources,
-        });
-        // The new journal is part of the sources from now on: record it while it
-        // is empty, or a launch that writes nothing would look changed.
-        if let Some(file) = journal.as_mut() {
-            file.sync(&db)?;
+        commit(&db)?;
+        let mut targets = ScrubTargets::for_redactions(&db, &self.redactions)?;
+        targets.ids.extend(stale);
+        targets.follow_redirects(&db)?;
+        if !targets.is_empty() {
+            scrub_journals(&db, &mut self.journal, self.client, &targets)?;
+            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
-        // A successful flush barrier must also survive loss of the new journal's directory entry.
-        #[cfg(unix)]
-        {
-            File::open(&dir)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            File::open(root)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        drain_redactions(&db, &mut journal, client)?;
-        scrub_known_redactions(&db, &mut journal, client)?;
-        import_legacy(
-            &root.join("logs"),
-            &mut db,
-            rx,
-            replies,
-            client,
-            &mut journal,
-            &mut deferred,
-        )?;
+        Ok(Some(db))
     }
+}
+
+/// This session's journal, durable in its directory before anything is in it.
+fn create_journal(root: &Path, dir: &Path) -> Result<ArchiveJournal, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("{stamp:020}-{}.jsonl", new_record_id());
+    let mut options = OpenOptions::new();
+    options.create_new(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(dir.join(&name)).map_err(|e| e.to_string())?;
+    // A successful flush barrier must also survive loss of the new journal's directory entry.
+    #[cfg(unix)]
+    for dir in [dir, root] {
+        File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(ArchiveJournal {
+        file: Some(file),
+        dir: dir.to_path_buf(),
+        name,
+        digest: Sha256::new(),
+        previous: Vec::new(),
+    })
+}
+
+fn journal_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut journals: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .collect();
+    // v1 journal names were random. Creation time preserves session order;
+    // all new names carry time, with metadata as compatibility fallback.
+    journals.sort_by_key(|path| {
+        let metadata = fs::metadata(path).ok();
+        let stamp = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split_once('-'))
+            .and_then(|(s, _)| s.parse::<u128>().ok())
+            .or_else(|| {
+                metadata
+                    .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+            })
+            .unwrap_or_default();
+        (stamp, path.clone())
+    });
+    Ok(journals)
+}
+
+fn run_archive(
+    root: Option<PathBuf>,
+    rx: &mpsc::Receiver<Task>,
+    replies: &mpsc::Sender<ArchiveReply>,
+    client: &ArchiveClient,
+    deferred: &mut VecDeque<Task>,
+) -> Result<(), String> {
+    let Some(root) = root else {
+        let db = open_projection(None)?;
+        return serve(db, None, rx, replies, client, deferred);
+    };
+    let dir = root.join("archive");
+    private_dir(&dir).map_err(|e| e.to_string())?;
+    remove_stale_scrub_files(&dir);
+    let journals = journal_paths(&dir)?;
+    let mut intake = Intake {
+        rx,
+        client,
+        journal: create_journal(&root, &dir)?,
+        backlog: VecDeque::new(),
+        redactions: Vec::new(),
+        appended: false,
+        deferred,
+    };
+    let Some(mut db) = intake.index(&root, &journals)? else {
+        // Quitting. What was received is in the journal, which the saved
+        // manifest does not match, so the next start indexes it. An unused
+        // journal is removed so as not to look like a change.
+        intake.drain()?;
+        let path = intake.journal.dir.join(&intake.journal.name);
+        if let Some(file) = intake.journal.file.take() {
+            if intake.appended {
+                file.sync_data().map_err(|e| e.to_string())?;
+            } else {
+                drop(file);
+                let _ = fs::remove_file(path);
+            }
+        }
+        return Ok(());
+    };
+    let mut journal = Some(intake.journal);
+    drain_redactions(&db, &mut journal, client)?;
+    scrub_known_redactions(&db, &mut journal, client)?;
+    if let Some(file) = journal.as_mut() {
+        file.sync(&db)?;
+    }
+    // Replay may have stored a body that a later event redacted: its pages
+    // must not stay behind in the write-ahead log.
+    let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    for task in std::mem::take(deferred) {
+        match task {
+            task @ Task::Restore(..) => deferred.push_back(task),
+            task => process_task(task, &mut db, &mut journal, replies, client)?,
+        }
+    }
+    import_legacy(
+        &root.join("logs"),
+        &mut db,
+        rx,
+        replies,
+        client,
+        &mut journal,
+        deferred,
+    )?;
+    serve(db, journal, rx, replies, client, deferred)
+}
+
+/// Work through the queue until the app quits.
+fn serve(
+    mut db: Connection,
+    mut journal: Option<ArchiveJournal>,
+    rx: &mpsc::Receiver<Task>,
+    replies: &mpsc::Sender<ArchiveReply>,
+    client: &ArchiveClient,
+    deferred: &mut VecDeque<Task>,
+) -> Result<(), String> {
     {
         let mut status = client.status.lock().unwrap();
         status.indexing = false;
@@ -2639,6 +2884,8 @@ fn import_legacy(
         }
     }
     paths.sort();
+    // Counted across files, so that many short logs reach the queue too (#427).
+    let mut count = 0usize;
     for (path, folder) in paths {
         if client.stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -2680,7 +2927,6 @@ fn import_legacy(
         };
         let mut reader = BufReader::new(file);
         let mut offset = 0u64;
-        let mut count = 0;
         while let Some((bytes, len, oversized)) =
             bounded_line(&mut reader).map_err(|e| e.to_string())?
         {
@@ -2728,7 +2974,7 @@ fn import_legacy(
                 commit(db)?;
                 begin(db)?;
             }
-            if count % 128 == 0 && deferred.len() < 4096 {
+            if count.is_multiple_of(128) && deferred.len() < 4096 {
                 commit(db)?;
                 for _ in 0..32 {
                     match rx.try_recv() {
@@ -3964,10 +4210,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            secure, 1,
-            "the recreated search table must keep secure delete"
-        );
+        assert_eq!(secure, 1, "the recreated search table must keep secure delete");
         let found = page(
             &service,
             SearchQuery {
@@ -3976,6 +4219,143 @@ mod tests {
             },
         );
         assert_eq!(found.0.len(), 2);
+    }
+
+    fn stall_indexing(root: &Scratch) {
+        STALLED_INDEXING
+            .lock()
+            .unwrap()
+            .push(root.0.join("archive"));
+    }
+    fn resume_indexing(root: &Scratch) {
+        let dir = root.0.join("archive");
+        STALLED_INDEXING
+            .lock()
+            .unwrap()
+            .retain(|stalled| *stalled != dir);
+    }
+    fn wait_for_journal(root: &Scratch, needle: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !contains(&journal_bytes(root), needle) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{needle} was not journaled while indexing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Every file of the index, the write-ahead log included.
+    fn index_bytes(root: &Scratch) -> Vec<u8> {
+        ["index.sqlite3", "index.sqlite3-wal"]
+            .iter()
+            .flat_map(|name| fs::read(root.0.join("archive").join(name)).unwrap_or_default())
+            .collect()
+    }
+    fn remove_index(root: &Scratch) {
+        for name in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
+            let _ = fs::remove_file(root.0.join("archive").join(name));
+        }
+    }
+
+    #[test]
+    fn work_arriving_while_indexing_survives_quitting_before_it_ends() {
+        let root = Scratch::new();
+        let service = ArchiveService::open(&root.0);
+        assert!(service.client.upsert(record("#a", "older history", "old")));
+        close(service);
+
+        stall_indexing(&root);
+        let service = ArchiveService::open(&root.0);
+        // More than the queue holds: none of it may be turned away.
+        for chunk in 0..5 {
+            for index in 0..1000 {
+                let id = format!("q{chunk}-{index}");
+                assert!(service.client.upsert(record("#a", &format!("queued {id}"), &id)));
+            }
+            wait_for_journal(&root, &format!("queued q{chunk}-999\""));
+        }
+        service.client.redact(conversation("#a"), "old".into());
+        wait_for_journal(&root, "\"event\":\"redact\"");
+        assert!(service.client.status().indexing);
+        drop(service);
+        resume_indexing(&root);
+
+        let service = ArchiveService::open(&root.0);
+        synced(&service);
+        assert_eq!(service.client.status().records, 5001);
+        let old = context_of(&service, &record("#a", "", "old"));
+        assert!(old.len() == 1 && old[0].redacted);
+        assert!(!contains(&journal_bytes(&root), "older history"));
+        assert!(!contains(&index_bytes(&root), "older history"));
+    }
+
+    #[test]
+    fn bodies_journaled_while_indexing_are_erased_by_their_redaction() {
+        for rebuild in [false, true] {
+            let root = Scratch::new();
+            let service = ArchiveService::open(&root.0);
+            assert!(service.client.upsert(record("#a", "earlier", "old")));
+            service.client.redact(conversation("#a"), "gone".into());
+            close(service);
+            if rebuild {
+                remove_index(&root);
+            }
+
+            stall_indexing(&root);
+            let service = ArchiveService::open(&root.0);
+            // Redacted while indexing, and replayed after an earlier redaction.
+            assert!(
+                service
+                    .client
+                    .upsert(record("#a", "hunter2-while-indexing", "new"))
+            );
+            wait_for_journal(&root, "hunter2-while-indexing");
+            service.client.redact(conversation("#a"), "new".into());
+            assert!(
+                service
+                    .client
+                    .upsert(record("#a", "hunter2-old-redaction", "gone"))
+            );
+            assert!(service.client.upsert(record("#a", "stays", "kept")));
+            wait_for_journal(&root, "stays");
+            resume_indexing(&root);
+            synced(&service);
+            assert_eq!(service.client.status().records, 4);
+            for bytes in [journal_bytes(&root), index_bytes(&root)] {
+                assert!(!contains(&bytes, "hunter2"), "rebuild={rebuild}");
+            }
+            assert!(contains(&journal_bytes(&root), "stays"));
+            close(service);
+        }
+    }
+
+    #[test]
+    fn many_short_logs_still_leave_the_queue_serviced() {
+        let root = Scratch::new();
+        root.log(b"[12:00] <alice> one\n");
+        for index in 0..200 {
+            fs::write(
+                root.0.join(format!("logs/network/#{index}.log")),
+                b"[12:00] <alice> one\n[12:01] <alice> two\n",
+            )
+            .unwrap();
+        }
+        let mut db = test_db();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (reply, _) = mpsc::channel();
+        let (flushed_tx, flushed) = mpsc::sync_channel(1);
+        tx.send(Task::Flush(flushed_tx)).unwrap();
+        import_legacy(
+            &root.0.join("logs"),
+            &mut db,
+            &rx,
+            &reply,
+            &ArchiveClient::default(),
+            &mut None,
+            &mut VecDeque::new(),
+        )
+        .unwrap();
+        assert_eq!(flushed.try_recv(), Ok(true), "no line count reached the queue");
     }
 
     #[test]
@@ -4347,7 +4727,7 @@ mod tests {
             fs::write(&path, changed.concat()).unwrap();
             let mut db = test_db();
             let client = ArchiveClient::default();
-            replay_journal(&path, &db, &client).unwrap();
+            replay_journal(&path, &db, &client, &mut || Ok(true)).unwrap();
             assert!(
                 all(&mut db).is_empty(),
                 "mutation {mutation} produced a partial record"
