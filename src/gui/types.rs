@@ -1973,9 +1973,14 @@ impl Channel {
             return false;
         }
         self.messages.push_back(msg);
+        // Requested history may stand above the limit (#450). Give that
+        // space back a row at a time, so what is being read does not vanish
+        // with the next line.
         if max > 0 {
-            while self.messages.len() > max {
-                self.messages.pop_front();
+            for _ in 0..2 {
+                if self.messages.len() > max {
+                    self.messages.pop_front();
+                }
             }
         }
         true

@@ -310,6 +310,9 @@ struct PendingHistoryRequest {
     /// raise unread and notifications. Latest-page fallbacks and user-requested
     /// history are never announced (#306).
     announce_arrivals: bool,
+    /// The user asked for this page (`/history`), so it may stand above the
+    /// scrollback limit; automatic history never does (#450).
+    requested: bool,
 }
 
 /// Most redacted msgids remembered to keep later history pages clean.
@@ -445,6 +448,8 @@ struct TextSendOutcome {
 }
 
 const IRC_MAX_LINE_BYTES: usize = 510;
+/// Most rows requested history may add above the scrollback limit (#450).
+const HISTORY_OVERFLOW_ROWS: usize = 2000;
 pub(crate) const PROJECT_SOURCE_URL: &str = "https://github.com/faratech/linefeed";
 const COMMAND_COMPLETIONS: &[&str] = &[
     "/accept",
@@ -2254,6 +2259,21 @@ impl Session {
         requested: Option<usize>,
         placement: HistoryPlacement,
     ) -> bool {
+        self.request_latest_history_as(target, requested, placement, false)
+    }
+
+    /// `/history` for the latest page: the user is waiting to see it.
+    fn request_user_history(&mut self, target: &str, limit: Option<usize>) -> bool {
+        self.request_latest_history_as(target, limit, HistoryPlacement::Prepend, true)
+    }
+
+    fn request_latest_history_as(
+        &mut self,
+        target: &str,
+        requested: Option<usize>,
+        placement: HistoryPlacement,
+        by_user: bool,
+    ) -> bool {
         if !self.chathistory_enabled {
             return false;
         }
@@ -2296,6 +2316,7 @@ impl Session {
                 shown: 0,
                 page_limit: limit,
                 announce_arrivals: direction == HistoryDirection::After,
+                requested: by_user,
             },
         )
     }
@@ -2388,6 +2409,8 @@ impl Session {
             shown: 0,
             page_limit: outgoing.limit.max(1),
             announce_arrivals: false,
+            // Typed by hand (/quote) or by the user's own auto-perform.
+            requested: true,
         });
         let owner = if let Some(correlation) = &request.correlation {
             correlation.owner
@@ -3250,7 +3273,12 @@ impl Session {
                                     .iter()
                                     .any(|live| Self::same_history_row(row, live))
                         });
-                        let room = self.max_scrollback.saturating_sub(
+                        let room = if batch.request.requested {
+                            self.max_scrollback.saturating_add(HISTORY_OVERFLOW_ROWS)
+                        } else {
+                            self.max_scrollback
+                        }
+                        .saturating_sub(
                             messages
                                 .len()
                                 .saturating_add(channel.messages.len())
@@ -3327,7 +3355,17 @@ impl Session {
         }
         history.extend(messages.drain(..));
 
+        let ceiling = self.max_scrollback.saturating_add(HISTORY_OVERFLOW_ROWS);
         if let Some(channel) = self.conversations.get_mut(&key) {
+            // Only a page the user asked for may grow a tab past its limit;
+            // anything else keeps at most what is already there (#450).
+            let requested =
+                batch.request.requested && batch.request.placement == HistoryPlacement::Prepend;
+            let limit = if requested {
+                ceiling
+            } else {
+                channel.messages.len().clamp(self.max_scrollback, ceiling)
+            };
             let mut rows = channel.messages.take_rows();
             if batch.request.placement == HistoryPlacement::Prepend {
                 history.append(&mut rows);
@@ -3335,7 +3373,17 @@ impl Session {
             } else {
                 Self::merge_catch_up_history(&mut rows, history);
             }
-            channel.replace_history(rows, self.max_scrollback);
+            // Say so rather than let an explicit request appear to do nothing.
+            if requested && rows.len() > limit && next.is_none() {
+                rows.push_back(
+                    ChatMessage::system_fmt(
+                        "--- Scrollback is full; the oldest history is not shown ---",
+                        &self.timestamp_format,
+                    )
+                    .without_logging(),
+                );
+            }
+            channel.replace_history(rows, limit);
         }
         let pending_ids: Vec<_> = self
             .conversations
@@ -4004,6 +4052,7 @@ mod connection_lifecycle_tests {
             shown: 0,
             page_limit: 10,
             announce_arrivals: false,
+            requested: false,
         }
     }
 
@@ -6407,6 +6456,7 @@ impl Session {
                             shown: 0,
                             page_limit: self.max_scrollback.max(1),
                             announce_arrivals: false,
+                            requested: false,
                         });
                         self.chathistory_batches.insert(
                             batch_id.to_string(),
@@ -15908,6 +15958,7 @@ pub(crate) mod tests {
                 shown: 0,
                 page_limit: 100,
                 announce_arrivals: false,
+                requested: false,
             });
 
         // The server holds two identical "ok" lines in that minute; only one

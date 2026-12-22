@@ -238,3 +238,100 @@ fn a_replayed_invite_is_history_not_a_new_invitation() {
     assert!(holds(&app, id, "bob invited carol to #room"));
     assert!(!holds(&app, id, "#spam"));
 }
+
+fn full_tab(app: &mut Session) -> ConversationId {
+    app.max_scrollback = 100;
+    app.enabled_caps.insert("batch".into());
+    app.chathistory_enabled = true;
+    let id = tab(app, "#room");
+    for n in 0..100 {
+        feed(
+            app,
+            &format!(
+                "@msgid=live{n};time=2026-01-02T00:{:02}:{:02}.000Z :bob!u@h PRIVMSG #room :live {n}",
+                n / 60,
+                n % 60
+            ),
+        );
+    }
+    id
+}
+
+fn older_page(app: &mut Session, name: &str, rows: usize) {
+    feed(app, &format!(":srv BATCH +{name} chathistory #room"));
+    for n in 0..rows {
+        feed(
+            app,
+            &format!(
+                "@batch={name};msgid={name}{n};time=2026-01-01T00:{:02}:{:02}.000Z :bob!u@h PRIVMSG #room :{name} {n}",
+                n / 60,
+                n % 60
+            ),
+        );
+    }
+    feed(app, &format!(":srv BATCH -{name}"));
+}
+
+fn len(app: &Session, id: ConversationId) -> usize {
+    app.conversation_channel(id).unwrap().messages.len()
+}
+
+#[test]
+fn requested_history_shows_in_a_full_tab_until_live_messages_trim_it() {
+    let (mut app, _rx) = session();
+    let id = full_tab(&mut app);
+    app.process_builtin_command("/history before #room msgid=live0 10");
+    older_page(&mut app, "old", 10);
+    assert!(holds(&app, id, "old 0"), "{:?}", &contents(&app, id)[..3]);
+    assert!(holds(&app, id, "lines of server history loaded"));
+    assert!(holds(&app, id, "live 99"));
+    let loaded = len(&app, id);
+    assert!(loaded > 100);
+
+    // Live traffic gives the space back a row at a time, so what is being
+    // read does not vanish with the first new line.
+    feed(&mut app, ":bob!u@h PRIVMSG #room :newer");
+    assert_eq!(len(&app, id), loaded - 1);
+    assert!(holds(&app, id, "old 9"));
+    for n in 0..loaded {
+        feed(&mut app, &format!(":bob!u@h PRIVMSG #room :later {n}"));
+    }
+    assert_eq!(len(&app, id), 100);
+}
+
+#[test]
+fn plain_history_and_raw_requests_are_asked_for_too() {
+    for command in [
+        "/history #room 10",
+        "/quote CHATHISTORY BEFORE #room msgid=live0 10",
+    ] {
+        let (mut app, _rx) = session();
+        let id = full_tab(&mut app);
+        app.process_builtin_command(command);
+        older_page(&mut app, "old", 5);
+        assert!(holds(&app, id, "old 0"), "{command}");
+    }
+}
+
+#[test]
+fn automatic_history_does_not_grow_a_tab_past_its_limit() {
+    for placement in [HistoryPlacement::Prepend, HistoryPlacement::Append] {
+        let (mut app, _rx) = session();
+        let id = full_tab(&mut app);
+        assert!(app.request_latest_history("#room", None, placement));
+        older_page(&mut app, "auto", 10);
+        assert_eq!(len(&app, id), 100, "{placement:?}");
+    }
+}
+
+#[test]
+fn requested_history_cannot_grow_a_tab_without_bound() {
+    let (mut app, _rx) = session();
+    let id = full_tab(&mut app);
+    for page in 0..25 {
+        app.process_builtin_command("/history before #room msgid=live0 100");
+        older_page(&mut app, &format!("p{page}-"), 100);
+    }
+    assert_eq!(len(&app, id), 100 + HISTORY_OVERFLOW_ROWS);
+    assert!(holds(&app, id, "Scrollback is full"));
+}
