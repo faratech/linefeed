@@ -2,10 +2,15 @@
 //! slot so dropping the oldest row never renumbers the remaining messages.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::identity::MessageRef;
 use super::message_ui::MessageDelivery;
 use super::{ChatMessage, formatting::strip_irc_formatting, truncate_chars};
+
+/// Revisions are unique across histories, so replacing one (`replace_history`,
+/// a rebuild) never brings back a number an older cache was built from.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scrollback {
@@ -14,6 +19,8 @@ pub(crate) struct Scrollback {
     by_key: HashMap<String, usize>,
     by_server_id: HashMap<String, usize>,
     replies: HashMap<String, HashSet<usize>>,
+    /// Moves on every change to the rows; zero is the empty history.
+    revision: u64,
 }
 
 // Read-only access keeps structural changes and the indexes together.
@@ -31,6 +38,7 @@ impl From<VecDeque<ChatMessage>> for Scrollback {
             ..Default::default()
         };
         history.reindex();
+        history.touch();
         for id in history.replies.keys().cloned().collect::<Vec<_>>() {
             history.refresh_replies(&id);
         }
@@ -45,6 +53,15 @@ impl From<Vec<ChatMessage>> for Scrollback {
 }
 
 impl Scrollback {
+    /// What anything worked out from the rows is keyed by.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn take_rows(&mut self) -> VecDeque<ChatMessage> {
         std::mem::take(self).rows
     }
@@ -61,6 +78,7 @@ impl Scrollback {
 
     /// Only for transport bookkeeping that leaves identities and replies intact.
     pub(super) fn delivery_rows_mut(&mut self) -> impl Iterator<Item = &mut ChatMessage> {
+        self.touch();
         self.rows.iter_mut()
     }
 
@@ -91,6 +109,7 @@ impl Scrollback {
 
     pub(super) fn reaction_target(&mut self, id: &str) -> Option<&mut ChatMessage> {
         let index = self.server_position(id)?;
+        self.touch();
         self.rows.get_mut(index)
     }
 
@@ -171,6 +190,7 @@ impl Scrollback {
     pub(super) fn push_back(&mut self, row: ChatMessage) {
         let index = self.rows.len();
         self.rows.push_back(row);
+        self.touch();
         self.index_row(index);
         self.resolve_row(index);
     }
@@ -179,6 +199,7 @@ impl Scrollback {
     pub(super) fn push_front(&mut self, row: ChatMessage) {
         self.head = self.head.wrapping_sub(1);
         self.rows.push_front(row);
+        self.touch();
         self.index_row(0);
         self.resolve_row(0);
     }
@@ -187,6 +208,7 @@ impl Scrollback {
         let Some(row) = self.rows.pop_front() else {
             return;
         };
+        self.touch();
         if let Some(parent) = &row.reply_to {
             self.forget_reply(parent, self.head);
         }
@@ -205,6 +227,7 @@ impl Scrollback {
     }
 
     pub(super) fn confirm_echo(&mut self, index: usize, echoed: &ChatMessage) {
+        self.touch();
         if let Some(parent) = self.rows[index].reply_to.take() {
             self.forget_reply(&parent, self.head.wrapping_add(index));
         }
@@ -227,6 +250,7 @@ impl Scrollback {
     pub(super) fn redact(&mut self, id: &str) {
         self.rows.retain(|row| row.msgid.as_deref() != Some(id));
         self.reindex();
+        self.touch();
         self.refresh_replies(id);
     }
 

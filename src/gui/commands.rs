@@ -690,6 +690,7 @@ impl Session {
                                     shown: 0,
                                     page_limit: page,
                                     announce_arrivals: false,
+                                    requested: true,
                                 }),
                             ))
                         }
@@ -714,6 +715,7 @@ impl Session {
                                     page_limit: page,
                                     // A dump the user asked for, not news.
                                     announce_arrivals: false,
+                                    requested: true,
                                 }),
                             ))
                         }
@@ -827,11 +829,7 @@ impl Session {
                     ));
                     return;
                 };
-                if self.request_latest_history(
-                    &target,
-                    requested_limit,
-                    super::HistoryPlacement::Prepend,
-                ) {
+                if self.request_user_history(&target, requested_limit) {
                     self.prepare_history_target(&target);
                 } else {
                     self.add_message_to_current(ChatMessage::system(

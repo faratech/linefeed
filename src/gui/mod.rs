@@ -20,6 +20,8 @@ mod message_ui;
 mod queries;
 mod scrollback;
 mod search;
+#[cfg(test)]
+mod session_regressions;
 mod snap;
 pub(crate) mod theme;
 mod types;
@@ -309,6 +311,36 @@ struct PendingHistoryRequest {
     /// raise unread and notifications. Latest-page fallbacks and user-requested
     /// history are never announced (#306).
     announce_arrivals: bool,
+    /// The user asked for this page (`/history`), so it may stand above the
+    /// scrollback limit; automatic history never does (#450).
+    requested: bool,
+}
+
+/// Most redacted msgids remembered to keep later history pages clean.
+const MAX_REMEMBERED_REDACTIONS: usize = 4096;
+
+/// Recently redacted messages as (canonical target, msgid). A replayed
+/// `REDACT` can precede its original: ahead of it in one page, or in the
+/// newer page of a backwards request (#428).
+#[derive(Default)]
+struct RecentRedactions {
+    ids: std::collections::HashSet<(String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl RecentRedactions {
+    fn insert(&mut self, target: String, msgid: String) {
+        let key = (target, msgid);
+        if !self.ids.insert(key.clone()) {
+            return;
+        }
+        self.order.push_back(key);
+        if self.order.len() > MAX_REMEMBERED_REDACTIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+    }
 }
 
 struct ChatHistoryBatch {
@@ -417,6 +449,8 @@ struct TextSendOutcome {
 }
 
 const IRC_MAX_LINE_BYTES: usize = 510;
+/// Most rows requested history may add above the scrollback limit (#450).
+const HISTORY_OVERFLOW_ROWS: usize = 2000;
 pub(crate) const PROJECT_SOURCE_URL: &str = "https://github.com/faratech/linefeed";
 const COMMAND_COMPLETIONS: &[&str] = &[
     "/accept",
@@ -715,6 +749,7 @@ pub struct Session {
     chathistory_enabled: bool,
     chathistory_limit: Option<usize>,
     chathistory_batches: HashMap<String, ChatHistoryBatch>,
+    redactions: RecentRedactions,
     batch_parents: HashMap<String, String>,
     batch_labels: HashMap<String, String>,
     multiline_batches: HashMap<String, MultilineBatch>,
@@ -953,6 +988,7 @@ impl Session {
             chathistory_enabled: false,
             chathistory_limit: None,
             chathistory_batches: HashMap::new(),
+            redactions: RecentRedactions::default(),
             batch_parents: HashMap::new(),
             batch_labels: HashMap::new(),
             multiline_batches: HashMap::new(),
@@ -2227,6 +2263,21 @@ impl Session {
         requested: Option<usize>,
         placement: HistoryPlacement,
     ) -> bool {
+        self.request_latest_history_as(target, requested, placement, false)
+    }
+
+    /// `/history` for the latest page: the user is waiting to see it.
+    fn request_user_history(&mut self, target: &str, limit: Option<usize>) -> bool {
+        self.request_latest_history_as(target, limit, HistoryPlacement::Prepend, true)
+    }
+
+    fn request_latest_history_as(
+        &mut self,
+        target: &str,
+        requested: Option<usize>,
+        placement: HistoryPlacement,
+        by_user: bool,
+    ) -> bool {
         if !self.chathistory_enabled {
             return false;
         }
@@ -2269,6 +2320,7 @@ impl Session {
                 shown: 0,
                 page_limit: limit,
                 announce_arrivals: direction == HistoryDirection::After,
+                requested: by_user,
             },
         )
     }
@@ -2361,6 +2413,8 @@ impl Session {
             shown: 0,
             page_limit: outgoing.limit.max(1),
             announce_arrivals: false,
+            // Typed by hand (/quote) or by the user's own auto-perform.
+            requested: true,
         });
         let owner = if let Some(correlation) = &request.correlation {
             correlation.owner
@@ -2917,6 +2971,10 @@ impl Session {
             IrcCommand::Setname(realname) => {
                 format!("{sender} changed their realname to {realname}")
             }
+            // An invitation in history is not one to act on again (#449).
+            IrcCommand::Invite(target, channel) => {
+                format!("{sender} invited {target} to {channel}")
+            }
             IrcCommand::Redact(target, _, reason) => format!(
                 "A message in {target} was redacted{}",
                 reason
@@ -3058,9 +3116,16 @@ impl Session {
         };
         let existing = &self.conversations[&key].messages;
         let mut page_ids = std::collections::HashSet::new();
+        // Redacted originals go before anything can archive or show them.
+        let canonical = self.network_support.canonicalize(&key);
         messages.retain(|message| {
             message.msgid.as_ref().is_none_or(|msgid| {
-                existing.server_position(msgid).is_none() && page_ids.insert(msgid.clone())
+                existing.server_position(msgid).is_none()
+                    && page_ids.insert(msgid.clone())
+                    && !self
+                        .redactions
+                        .ids
+                        .contains(&(canonical.clone(), msgid.clone()))
             })
         });
         if batch.request.placement == HistoryPlacement::Append {
@@ -3212,7 +3277,12 @@ impl Session {
                                     .iter()
                                     .any(|live| Self::same_history_row(row, live))
                         });
-                        let room = self.max_scrollback.saturating_sub(
+                        let room = if batch.request.requested {
+                            self.max_scrollback.saturating_add(HISTORY_OVERFLOW_ROWS)
+                        } else {
+                            self.max_scrollback
+                        }
+                        .saturating_sub(
                             messages
                                 .len()
                                 .saturating_add(channel.messages.len())
@@ -3289,7 +3359,17 @@ impl Session {
         }
         history.extend(messages.drain(..));
 
+        let ceiling = self.max_scrollback.saturating_add(HISTORY_OVERFLOW_ROWS);
         if let Some(channel) = self.conversations.get_mut(&key) {
+            // Only a page the user asked for may grow a tab past its limit;
+            // anything else keeps at most what is already there (#450).
+            let requested =
+                batch.request.requested && batch.request.placement == HistoryPlacement::Prepend;
+            let limit = if requested {
+                ceiling
+            } else {
+                channel.messages.len().clamp(self.max_scrollback, ceiling)
+            };
             let mut rows = channel.messages.take_rows();
             if batch.request.placement == HistoryPlacement::Prepend {
                 history.append(&mut rows);
@@ -3297,7 +3377,17 @@ impl Session {
             } else {
                 Self::merge_catch_up_history(&mut rows, history);
             }
-            channel.replace_history(rows, self.max_scrollback);
+            // Say so rather than let an explicit request appear to do nothing.
+            if requested && rows.len() > limit && next.is_none() {
+                rows.push_back(
+                    ChatMessage::system_fmt(
+                        "--- Scrollback is full; the oldest history is not shown ---",
+                        &self.timestamp_format,
+                    )
+                    .without_logging(),
+                );
+            }
+            channel.replace_history(rows, limit);
         }
         let pending_ids: Vec<_> = self
             .conversations
@@ -3447,6 +3537,7 @@ impl Session {
         self.events.push(SessionEvent::EndpointChanged);
         self.pending_cycles.clear();
         self.conversations.clear();
+        self.redactions = Default::default();
         self.current_conversation = None;
         self.input_text.clear();
         self.composer = Default::default();
@@ -3461,6 +3552,8 @@ impl Session {
         self.show_channel_info = false;
         self.server_messages.clear();
         self.server_unread = 0;
+        // The connection editor offers these for the current bouncer (#443).
+        self.bouncer_networks.clear();
         self.selected_user = None;
         self.pending_invites.clear();
         self.pending_channel_keys.clear();
@@ -3966,6 +4059,7 @@ mod connection_lifecycle_tests {
             shown: 0,
             page_limit: 10,
             announce_arrivals: false,
+            requested: false,
         }
     }
 
@@ -5028,8 +5122,10 @@ impl Session {
         for channel in self.conversations.values_mut() {
             if channel.has_user(old_nick) {
                 channel.push_trimmed(sys_msg.clone(), max);
-                channel.rename_user(old_nick, new_nick);
             }
+            // Unconditional: a NAMES reply still arriving may list the old
+            // nick before the member list does (#451).
+            channel.rename_user(old_nick, new_nick);
         }
         let old_identity_key = self.network_support.canonicalize(old_nick);
         let new_key = self.network_support.canonicalize(new_nick);
@@ -5106,6 +5202,66 @@ impl Session {
             .push(SessionEvent::ConversationMerged { survivor, retired });
     }
 
+    /// Withdraw a redacted message from everywhere it is kept: the archive
+    /// (and through it search and the text logs), activity, and scrollback.
+    /// `replaying` names the conversation whose history carried the `REDACT`.
+    /// Returns the open tab it applied to and whether a row was removed.
+    fn apply_redaction(
+        &mut self,
+        target: &str,
+        msgid: &str,
+        sender: Option<String>,
+        replaying: Option<String>,
+    ) -> (Option<String>, bool) {
+        // A peer's DM redaction is relayed with our own nick as the target,
+        // exactly like the PRIVMSG it retracts, while the query tab is named
+        // after the peer. Resolve through the negotiated casemapping and
+        // never create a tab here. A replayed one may name a nick we no
+        // longer hold, but a query's history is only ever about that query.
+        let routed = self.strip_status_prefix(target);
+        let name = if self.is_channel_name(routed) {
+            routed.to_string()
+        } else if let Some(replaying) = replaying.filter(|name| !self.is_channel_name(name)) {
+            replaying
+        } else {
+            match sender {
+                Some(sender) if self.identifiers_equal(routed, &self.my_nick) => sender,
+                _ => routed.to_string(),
+            }
+        };
+        let key = self.channel_key(&name);
+        let target = key.clone().unwrap_or(name);
+        self.redactions.insert(
+            self.network_support.canonicalize(&target),
+            msgid.to_string(),
+        );
+        let reference = key
+            .as_deref()
+            .and_then(|key| self.conversations.get(key))
+            .and_then(|channel| {
+                channel
+                    .messages
+                    .server_position(msgid)
+                    .map(|index| &channel.messages[index])
+            })
+            .map(|message| self.live_message_reference(&target, message))
+            .unwrap_or_else(|| identity::MessageRef {
+                conversation: self.conversation_key(&target),
+                archive_id: None,
+                server_msgid: Some(msgid.to_string()),
+                server_time: None,
+            });
+        if let Some(archive) = &self.archive_client {
+            archive.redact_reference(&reference);
+        }
+        self.events.push(SessionEvent::MessageRedacted(reference));
+        let removed = key
+            .as_deref()
+            .and_then(|key| self.conversations.get_mut(key))
+            .is_some_and(|channel| channel.redact_message(msgid));
+        (key, removed)
+    }
+
     fn rename_conversation(&mut self, id: ConversationId, new: &str) {
         let Some(old) = self.target_name(id).map(str::to_owned) else {
             return;
@@ -5179,9 +5335,30 @@ impl Session {
         let history_batch = msg
             .get_batch()
             .and_then(|batch_id| self.containing_history_batch(&batch_id));
+        if history_batch.is_some()
+            && matches!(msg.command, IrcCommand::Invite(..))
+            && msg.prefix.is_some()
+            && msg
+                .get_sender_nick()
+                .is_some_and(|sender| self.is_ignored(&sender, msg.prefix.as_deref()))
+        {
+            return;
+        }
         if let Some(batch_id) = history_batch.as_deref()
             && let Some(event) = self.history_event_message(&msg)
         {
+            // A replayed redaction is applied as well as noted. Ignoring its
+            // sender does not keep the message it withdraws (#428).
+            if let IrcCommand::Redact(target, msgid, _) = &msg.command {
+                let replaying = self
+                    .chathistory_batches
+                    .get(batch_id)
+                    .and_then(|batch| batch.request.correlation.as_ref())
+                    .and_then(|correlation| correlation.owner)
+                    .and_then(|owner| self.target_name(owner))
+                    .map(str::to_owned);
+                self.apply_redaction(target, msgid, msg.get_sender_nick(), replaying);
+            }
             self.queue_chathistory_message(batch_id, event);
             self.scroll_to_bottom = true;
             return;
@@ -5523,47 +5700,11 @@ impl Session {
             }
 
             IrcCommand::Redact(target, msgid, reason) => {
-                // A peer's DM redaction is relayed with our own nick as the
-                // target, exactly like the PRIVMSG it retracts, while the query
-                // tab is named after the peer. Resolve through the negotiated
-                // casemapping and never create a tab here.
-                let routed = self.strip_status_prefix(target);
-                let name = match msg.get_sender_nick() {
-                    Some(sender)
-                        if !self.is_channel_name(routed)
-                            && self.identifiers_equal(routed, &self.my_nick) =>
-                    {
-                        sender
-                    }
-                    _ => routed.to_string(),
-                };
-                let key = self.channel_key(&name);
-                let target = key.clone().unwrap_or(name);
-                let target = target.as_str();
-                let reference = key
-                    .as_deref()
-                    .and_then(|key| self.conversations.get(key))
-                    .and_then(|channel| {
-                        channel
-                            .messages
-                            .server_position(msgid)
-                            .map(|index| &channel.messages[index])
-                    })
-                    .map(|message| self.live_message_reference(target, message))
-                    .unwrap_or_else(|| identity::MessageRef {
-                        conversation: self.conversation_key(target),
-                        archive_id: None,
-                        server_msgid: Some(msgid.clone()),
-                        server_time: None,
-                    });
-                if let Some(archive) = &self.archive_client {
-                    archive.redact_reference(&reference);
-                }
-                self.events.push(SessionEvent::MessageRedacted(reference));
+                let (key, removed) =
+                    self.apply_redaction(target, msgid, msg.get_sender_nick(), None);
                 if let Some(key) = &key
                     && let Some(channel) = self.conversations.get_mut(key)
                 {
-                    let removed = channel.redact_message(msgid);
                     let reason = reason
                         .as_deref()
                         .filter(|reason| !reason.is_empty())
@@ -5964,16 +6105,13 @@ impl Session {
                 // Remove user from all channels, optionally show quit message
                 let max = self.max_scrollback;
                 for channel in self.conversations.values_mut() {
-                    if channel.has_user(&sender) {
-                        if !self.hide_join_part {
-                            let sys_msg = ChatMessage::system(&format!(
-                                "{} has quit ({})",
-                                sender, reason_str
-                            ));
-                            channel.push_trimmed(sys_msg, max);
-                        }
-                        channel.remove_user(&sender);
+                    if !self.hide_join_part && channel.has_user(&sender) {
+                        let sys_msg =
+                            ChatMessage::system(&format!("{} has quit ({})", sender, reason_str));
+                        channel.push_trimmed(sys_msg, max);
                     }
+                    // Unconditional, for a NAMES reply still arriving (#451).
+                    channel.remove_user(&sender);
                 }
                 // Evict orphaned identities instead of retaining them
                 // offline forever; monitored / still-present users are
@@ -6324,6 +6462,7 @@ impl Session {
                             shown: 0,
                             page_limit: self.max_scrollback.max(1),
                             announce_arrivals: false,
+                            requested: false,
                         });
                         self.chathistory_batches.insert(
                             batch_id.to_string(),
@@ -7974,8 +8113,10 @@ impl Session {
             identity.online = value;
         }
         let identity = identity.clone();
+        let mapping = self.network_support.case_mapping;
+        let folded = mapping.canonicalize(&identity.nick);
         for channel in self.conversations.values_mut() {
-            channel.apply_user_identity(&identity);
+            channel.apply_folded_identity(&identity, mapping, &folded);
         }
     }
 
@@ -15835,6 +15976,7 @@ pub(crate) mod tests {
                 shown: 0,
                 page_limit: 100,
                 announce_arrivals: false,
+                requested: false,
             });
 
         // The server holds two identical "ok" lines in that minute; only one
