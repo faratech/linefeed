@@ -9477,54 +9477,70 @@ impl Session {
                         }
                         let response = row.response;
                         if !msg.is_system {
-                            response.context_menu(|ui| {
-                                if ui.button("Copy message").clicked() {
-                                    ui.ctx().copy_text(strip_irc_formatting(&msg.content));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
+                            // The words are widgets of their own, selectable,
+                            // so the row hears a right click only on its blank
+                            // parts: ask where the pointer is instead (#439).
+                            let asked = response.container_contains_pointer()
+                                && rows_ui.input(|input| input.pointer.secondary_clicked());
+                            let open = if asked {
+                                Some(egui::SetOpenCommand::Bool(true))
+                            } else if response.clicked() {
+                                Some(egui::SetOpenCommand::Bool(false))
+                            } else {
+                                None
+                            };
+                            egui::Popup::context_menu(&response)
+                                .open_memory(open)
+                                .show(|ui| {
+                                    if ui.button("Copy message").clicked() {
+                                        ui.ctx().copy_text(strip_irc_formatting(&msg.content));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            msg.msgid.is_some()
+                                                && self.enabled_caps.contains("message-tags"),
+                                            egui::Button::new("Reply"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.timeline.borrow_mut().actions.push(
+                                            message_ui::MessageAction::Reply(
+                                                msg.message_key.clone(),
+                                            ),
+                                        );
+                                        ui.close();
+                                    }
+                                    if let Some(id) = &msg.reply_to
+                                        && ui.button("Show replied message").clicked()
+                                    {
+                                        self.timeline
+                                            .borrow_mut()
+                                            .actions
+                                            .push(message_ui::MessageAction::Reveal(id.clone()));
+                                        ui.close();
+                                    }
+                                    ui.add_enabled_ui(
                                         msg.msgid.is_some()
                                             && self.enabled_caps.contains("message-tags"),
-                                        egui::Button::new("Reply"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.timeline.borrow_mut().actions.push(
-                                        message_ui::MessageAction::Reply(msg.message_key.clone()),
-                                    );
-                                    ui.close();
-                                }
-                                if let Some(id) = &msg.reply_to
-                                    && ui.button("Show replied message").clicked()
-                                {
-                                    self.timeline
-                                        .borrow_mut()
-                                        .actions
-                                        .push(message_ui::MessageAction::Reveal(id.clone()));
-                                    ui.close();
-                                }
-                                ui.add_enabled_ui(
-                                    msg.msgid.is_some()
-                                        && self.enabled_caps.contains("message-tags"),
-                                    |ui| {
-                                        ui.horizontal(|ui| {
-                                            for emoji in ["👍", "❤️", "😂", "🎉", "👀", "👎"]
-                                            {
-                                                if ui.button(emoji).clicked() {
-                                                    self.timeline.borrow_mut().actions.push(
-                                                        message_ui::MessageAction::React(
-                                                            msg.message_key.clone(),
-                                                            emoji.into(),
-                                                        ),
-                                                    );
-                                                    ui.close();
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for emoji in ["👍", "❤️", "😂", "🎉", "👀", "👎"]
+                                                {
+                                                    if ui.button(emoji).clicked() {
+                                                        self.timeline.borrow_mut().actions.push(
+                                                            message_ui::MessageAction::React(
+                                                                msg.message_key.clone(),
+                                                                emoji.into(),
+                                                            ),
+                                                        );
+                                                        ui.close();
+                                                    }
                                                 }
-                                            }
-                                        });
-                                    },
-                                );
-                            });
+                                            });
+                                        },
+                                    );
+                                });
                         }
                         drawn += 1;
                     }

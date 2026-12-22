@@ -570,3 +570,46 @@ fn formatting_codes_stay_out_of_the_reply_banner_the_clipboard_and_channel_info(
         "topic as shown: {shown:?}"
     );
 }
+
+#[test]
+fn a_right_click_anywhere_on_a_message_opens_its_menu() {
+    let rows = || {
+        vec![
+            said("alice", "plain words here"),
+            said("bob", "look https://example.com/page now"),
+            said("carol", "a mention of me"),
+        ]
+    };
+    let mut missed = Vec::new();
+    for (what, target, offset) in [
+        ("words", "plain words here", 0.0),
+        ("a link", "https://example.com/page", 0.0),
+        ("words after a link", " now", 0.0),
+        ("the nick", "alice", 0.0),
+        ("blank space in the row", "plain words here", 300.0),
+        ("a mention row", "a mention of ", 0.0),
+    ] {
+        let mut app = session();
+        let mut rows = rows();
+        rows[2].is_highlight = true;
+        open(&mut app, rows);
+        let ctx = egui::Context::default();
+        let shown = painted(&mut app, &ctx, 900.0, Vec::new(), scrollback);
+        let position = rect_of(&shown, target).center() + egui::vec2(offset, 0.0);
+        let shown = click(
+            &mut app,
+            &ctx,
+            900.0,
+            position,
+            egui::PointerButton::Secondary,
+            scrollback,
+        );
+        if !shown.iter().any(|(text, _)| text == "Copy message") {
+            missed.push(what);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "right click opened no menu on {missed:?}"
+    );
+}
