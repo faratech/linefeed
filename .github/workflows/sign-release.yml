@@ -23,7 +23,7 @@ jobs:
     env:
       __COMPAT_LAYER: RunAsInvoker
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag }}
       - uses: actions/setup-python@v7
