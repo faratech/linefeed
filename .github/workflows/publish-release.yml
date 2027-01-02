@@ -23,7 +23,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag }}
       - uses: actions/setup-python@v7
